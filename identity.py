@@ -411,6 +411,10 @@ def oidc_callback():
 def settings():
     value = config()
     if request.method == "POST":
+        from approvals import approval_gate
+        approval_response = approval_gate()
+        if approval_response is not None:
+            return approval_response
         try:
             updated = {key: request.form.get(key, "").strip() for key in DEFAULTS if key not in SECRET_FIELDS | {"revision", "allow_local_breakglass", "oidc_authorization_origin"}}
             updated["oidc_authorization_origin"] = ""
