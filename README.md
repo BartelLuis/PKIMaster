@@ -64,7 +64,8 @@ with optional MultiCA management:
 | Four-eyes approvals | Optionally require a different MFA-enrolled administrator to approve sensitive changes, including user access and backup export. |
 | CA rollover | Rekey subordinate and root CAs on separate servers and overlap old and new trust paths during migration. |
 | Backup provenance | Sign manual and scheduled encrypted backups; verify the Ed25519 signer against a fingerprint retained independently before recovery. |
-| Passkeys | Optionally use WebAuthn passkeys as a phishing-resistant second factor, while retaining the required TOTP/recovery fallback. |
+| Transparency log | Every issuance appends a public hash-chained record; the Merkle root is signed at each append and anyone can verify a certificate's inclusion with the published checkpoint and scripts/verify-transparency.py. |
+| Passkeys | Optionally use WebAuthn passkeys as a phishing-resistant second factor, or enable per-passkey passwordless sign-in, while retaining the required TOTP/recovery fallback. |
 | SCEP and EST | Optionally enable credential-scoped device enrollment under certificate-template and domain constraints. Both protocols are disabled by default. |
 | MultiCA | Optionally manage multiple independent local CAs, select an Issuing CA for issuance and renewal, and configure a default CA for integrations. |
 
@@ -84,10 +85,14 @@ operational baseline and does not claim certification.
 | Scheduled backups | Deliver encrypted snapshots to SFTP, retain a chosen number and monitor overdue jobs. Keep the private recovery key outside the CA. |
 | External audit archive | Deliver verified audit records and checkpoints to a separate SFTP archive and detect conflicting retained history. |
 | Deployment checks | Verify the certificate actually served by a configured TLS endpoint, including hostname, chain, fingerprint and expiry. |
+| OCSP | Answer signed good/revoked/unknown status requests (RFC 6960) for issued certificates over the same key backends, with nonce support; operates without a browser session like the CRL and AIA endpoints. |
+| Renewals | Work expiring certificates from a renewal queue (7/30/90/365-day horizons, most urgent first) and renew devices in place via EST /simplerenew or SCEP RenewalReq with proof of possession of the existing key. |
+| Directory publication | Publish issued certificates into LDAP or Active Directory account attributes (e.g. userCertificate) over StartTLS/LDAPS with an encrypted service account; failed accounts stay pending. |
+| Forensic audit export | Export the verified audit chain, optionally including per-event MACs, incrementally for SIEM shipping, and verify any export independently with scripts/verify-audit-export.py. |
 | ACME | Enroll approved clients using one-use external account binding; issue and renew through HTTP-01 or DNS-01 under certificate-template policy. |
 | Console | Use the redesigned responsive interface in Light, Dark or System mode, with a saved per-browser preference. |
 
-Automation and ACME are disabled until configured. See [automation and recovery-key setup](docs/AUTOMATION.md), [ACME client setup](docs/ACME.md) and [monitoring](docs/MONITORING.md).
+Automation and ACME are disabled until configured. See [automation and recovery-key setup](docs/AUTOMATION.md), [requesting a certificate with ACME on Debian](#request-a-certificate-with-acme-on-debian), [ACME protocol and policy](docs/ACME.md) and [monitoring](docs/MONITORING.md).
 
 ## Optional MultiCA mode
 
@@ -203,6 +208,167 @@ setup remains possible; backup restore still requires localhost or an SSH tunnel
 
 Create the first administrator and organization through the setup page. There are no default credentials. Setup closes permanently after the first administrator is created. All users must enroll a SHA-256 TOTP authenticator (six digits, 30 seconds) before accessing the PKI. Scan the enrollment QR code or copy the complete `otpauth://` URI into your authenticator, including Bitwarden, so it uses the correct algorithm and settings. Then open **Account security** and generate recovery codes with a fresh authenticator code. Store the codes separately: they are shown once, and each can be used once after your normal sign-in to enroll a replacement authenticator.
 For later accounts, the creating administrator receives a short-lived setup key and must transfer it to the user over a separate protected channel; a password-authenticated browser cannot retrieve it.
+
+## Request a certificate with ACME on Debian
+
+This example uses **Certbot on Debian 13** to obtain a TLS server certificate for
+`app.example.net` from `https://issuingca.example.net:8443/acme/directory`.
+Replace the hostnames, email address and credentials with your own values. Run
+the shell commands on the **Debian host that needs the certificate**. If logged
+in as root, omit `sudo`.
+
+### 1. Prepare the Issuing CA in PKIMaster
+
+1. Use an active CA with the **Issuing** role, its imported parent chain and
+   current parent CRLs. ACME does not issue server certificates from a Root or
+   Intermediate CA. In MultiCA mode, select this Issuing CA as the default in
+   **Settings**.
+2. Set **Public HTTPS base URL** to the reachable Issuing CA address, including
+   its port, for example `https://issuingca.example.net:8443`. Its HTTPS
+   certificate must cover that hostname. Configure its CRL/AIA publication URLs
+   before issuing certificates.
+3. Under **Certificate templates**, create or enable a **TLS server** template,
+   select **ACME accounts** under **Who can use this template**, and permit the
+   intended DNS suffix, such as `example.net`. Set the required validity limits.
+4. Under **ACME**, enable the service and **HTTP-01**. For targets with private
+   intranet IP addresses, also enable **Allow HTTP-01 on private intranet
+   addresses**. The Issuing CA must resolve `app.example.net` to the Debian
+   client and reach it over TCP port **80**; the client must reach the Issuing CA
+   over HTTPS on **8443** in this example. Check both A and AAAA records.
+5. Under **Authorize a client**, select the template, permit `app.example.net`
+   and generate a one-use credential. Copy the **EAB key ID** and **EAB HMAC
+   key**. These authorize one account registration and expire after seven days.
+
+### 2. Install Certbot and establish HTTPS trust
+
+```sh
+sudo apt update
+sudo apt install certbot ca-certificates curl openssl
+```
+
+If the Issuing CA's HTTPS certificate uses a private CA, obtain that CA's root
+certificate from your administrator as `pkimaster-https-root.crt` (PEM format,
+one certificate per file). Compare its SHA-256 fingerprint with the value from
+your administrator, then install it in the Debian trust store:
+
+```sh
+openssl x509 -in pkimaster-https-root.crt -noout -subject -fingerprint -sha256
+sudo install -m 0644 pkimaster-https-root.crt /usr/local/share/ca-certificates/pkimaster-https-root.crt
+sudo update-ca-certificates
+curl --fail --show-error https://issuingca.example.net:8443/acme/directory
+```
+
+The last command must return the ACME directory JSON without a TLS error. The
+HTTPS issuer can differ from the CA that issues application certificates.
+Trusting a root does not fix a hostname mismatch in the bootstrap HTTPS
+certificate; configure a matching HTTPS certificate in PKIMaster first.
+See Debian's [trust-store instructions](https://manpages.debian.org/trixie/ca-certificates/update-ca-certificates.8.en.html).
+
+### 3. Register the ACME account once
+
+Put the enrollment credentials in a root-readable configuration file instead
+of entering the HMAC secret on the command line:
+
+```sh
+sudo install -m 0600 /dev/null /root/pkimaster-eab.ini
+sudoedit /root/pkimaster-eab.ini
+```
+
+As root without `sudo`, use `editor /root/pkimaster-eab.ini` to edit the file.
+
+Enter these settings, replacing the placeholders. Use the directory URL shown
+on PKIMaster's **ACME** page:
+
+```ini
+server = https://issuingca.example.net:8443/acme/directory
+email = admin@example.net
+agree-tos = true
+non-interactive = true
+eab-kid = REPLACE_WITH_EAB_KEY_ID
+eab-hmac-key = REPLACE_WITH_EAB_HMAC_KEY
+```
+
+```sh
+sudo certbot register --config /root/pkimaster-eab.ini
+```
+
+After successful registration, remove the temporary enrollment file:
+
+```sh
+sudo rm /root/pkimaster-eab.ini
+```
+
+Keep `/etc/letsencrypt/`, including its account keys. Later requests and renewals
+use the registered account; they do not need another EAB credential. Certbot's
+[configuration-file guide](https://eff-certbot.readthedocs.io/en/stable/using.html#configuration-file)
+describes the file format.
+
+### 4. Request the certificate
+
+With port **80 free on the Debian client**, use Certbot's temporary HTTP server:
+
+```sh
+sudo certbot certonly --standalone --non-interactive --server https://issuingca.example.net:8443/acme/directory --preferred-challenges http --key-type ecdsa --cert-name app.example.net -d app.example.net
+```
+
+If a web server already serves port 80, use its document root instead. For
+example, when `/var/www/html` is served for `app.example.net`:
+
+```sh
+sudo certbot certonly --webroot -w /var/www/html --non-interactive --server https://issuingca.example.net:8443/acme/directory --preferred-challenges http --key-type ecdsa --cert-name app.example.net -d app.example.net
+```
+
+Choose one method. For webroot, `http://app.example.net/.well-known/acme-challenge/`
+must serve the challenge files directly with HTTP 200, without authentication,
+redirects to HTTPS or compression. Add more `-d` arguments for additional DNS
+names, and permit each name in both the EAB grant and certificate template.
+For RSA, replace `--key-type ecdsa` with `--key-type rsa --rsa-key-size 3072`.
+Wildcard certificates require DNS-01 and a suitable DNS plugin; see the
+[ACME guide](docs/ACME.md#certbot-example).
+
+### 5. Use the certificate and enable renewal
+
+```sh
+sudo certbot certificates
+sudo openssl x509 -in /etc/letsencrypt/live/app.example.net/cert.pem -noout -subject -issuer -dates -ext subjectAltName
+```
+
+| File under `/etc/letsencrypt/live/app.example.net/` | Use |
+| --- | --- |
+| `cert.pem` | The issued server certificate. |
+| `chain.pem` | The issuer chain returned by PKIMaster. |
+| `fullchain.pem` | Certificate and chain for the TLS service. |
+| `privkey.pem` | Private key; keep access restricted to the service and administrators. |
+
+Configure your service to use `fullchain.pem` and `privkey.pem`, then reload it.
+`certonly` obtains the certificate without configuring the service. Applications
+connecting to it must trust your private PKI's root CA independently.
+
+```sh
+sudo systemctl enable --now certbot.timer
+sudo systemctl list-timers certbot.timer
+sudo certbot renew --cert-name app.example.net --server https://issuingca.example.net:8443/acme/directory
+```
+
+The renewal command only replaces certificates that are due. Certbot retains
+the ACME server and validation method for its scheduled renewals. Keep parent
+CRLs current on the Issuing CA and the HTTP challenge reachable; standalone
+needs port 80 free again at renewal time. Configure a deployment hook to reload
+your service after a successful renewal. For nginx, create an executable file
+`/etc/letsencrypt/renewal-hooks/deploy/reload-nginx` containing:
+
+```sh
+#!/bin/sh
+nginx -t && systemctl reload nginx
+```
+
+Use this hook only on nginx hosts and make it executable with
+`sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/reload-nginx`.
+PKIMaster has no separate staging endpoint. Certbot's `--dry-run` normally uses
+Let's Encrypt staging; explicitly targeting PKIMaster with `--server` still
+issues a real private-CA certificate, which the dry run does not save.
+See the [Debian Certbot manual](https://manpages.debian.org/trixie/certbot/certbot.1.en.html)
+for command options and renewal hooks.
 
 ## Web-only configuration
 
