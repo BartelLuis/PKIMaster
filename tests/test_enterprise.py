@@ -339,7 +339,10 @@ class EnterpriseTestCase(unittest.TestCase):
 
     def test_https_upload_rejects_client_only_purpose_or_unusable_san(self):
         self.setup_admin()
-        for options in ({"eku": [ExtendedKeyUsageOID.CLIENT_AUTH]}, {"san": [x509.RFC822Name("admin@example.com")]}, {"san": []}):
+        # An empty-SAN variant is no longer constructible: cryptography 51
+        # rejects building and parsing empty GeneralNames, so such uploads
+        # already fail at certificate load with a client error.
+        for options in ({"eku": [ExtendedKeyUsageOID.CLIENT_AUTH]}, {"san": [x509.RFC822Name("admin@example.com")]}):
             certificate, private_key = self.tls_files(**options)
             response = self.post("/settings", self.settings_data(tls_certificate=(io.BytesIO(certificate), "cert.pem"), tls_private_key=(io.BytesIO(private_key), "key.pem")))
             self.assertEqual(response.status_code, 400, response.data)
