@@ -299,9 +299,15 @@ def _tls_upload() -> bytes | None:
     if max(len(certificate_bytes), len(private_key_bytes)) > 65536:
         raise ValueError("Each HTTPS certificate or key file must be 64 KiB or smaller.")
     try:
-        certificates = x509.load_pem_x509_certificates(certificate_bytes)
-        certificate = certificates[0]
-        private_key = serialization.load_pem_private_key(private_key_bytes, password=None)
+        try:
+            certificates = x509.load_pem_x509_certificates(certificate_bytes)
+            certificate = certificates[0]
+            private_key = serialization.load_pem_private_key(private_key_bytes, password=None)
+        except (ValueError, TypeError, IndexError, UnsupportedAlgorithm) as exc:
+            # Includes hostile files that newer cryptography releases refuse to
+            # parse (for example empty GeneralNames extensions): one generic
+            # client-facing message, library details stay internal.
+            raise ValueError("Upload an unencrypted PEM private key and a PEM server certificate containing a Subject Alternative Name.") from exc
         if isinstance(private_key, rsa.RSAPrivateKey):
             strong_key = private_key.key_size >= 2048
         elif isinstance(private_key, ec.EllipticCurvePrivateKey):
@@ -501,6 +507,8 @@ def init_enterprise(app) -> None:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.is_secure:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         form_action = "'self'"
         if request.endpoint in {"enterprise.login", "identity.oidc_start"}:
             from identity import form_action_origin
