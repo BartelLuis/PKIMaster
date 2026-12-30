@@ -257,6 +257,107 @@ class ScepEstTests(unittest.TestCase):
             ).fetchone()["used_at"])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM certificates").fetchone()[0], 1)
 
+    def test_scep_pkcsreq_rejection_returns_signed_failure_certrep(self):
+        issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        issuer_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test SCEP CA")])
+        now = datetime.now(UTC)
+        issuer = (
+            x509.CertificateBuilder().subject_name(issuer_name).issuer_name(issuer_name)
+            .public_key(issuer_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=30))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+            .sign(issuer_key, hashes.SHA256())
+        )
+        client_signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        client_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "SCEP client")])
+        client_certificate = (
+            x509.CertificateBuilder().subject_name(client_name).issuer_name(client_name)
+            .public_key(client_signing_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(True, False, True, False, False, False, False, None, None), critical=True)
+            .sign(client_signing_key, hashes.SHA256())
+        )
+        csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "scep.example.com")]))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("scep.example.com")]), critical=False)
+            .add_attribute(x509.ObjectIdentifier(scep_est.OID_CHALLENGE_PASSWORD), b"wrong-challenge-password-value")
+            .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+        )
+        secret = "9" * 48
+        with self.app.app_context():
+            db = get_db()
+            template_id = db.execute("SELECT id FROM certificate_templates WHERE builtin='server'").fetchone()[0]
+            db.execute("""INSERT INTO authorities
+                (id,name,role,common_name,parent_id,certificate_pem,private_key_pem,
+                 serial_number,not_before,not_after,state,csr_pem,parent_chain_pem,
+                 parent_crls_pem,key_backend,key_reference)
+                VALUES (1,'Test SCEP CA','issuing','Test SCEP CA',NULL,?,?,?,?,?,
+                        'active','','','','software','')""",
+                (issuer.public_bytes(serialization.Encoding.PEM).decode(),
+                 encrypt_private_key(issuer_key.private_bytes(
+                     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                     serialization.NoEncryption()).decode()),
+                 format(issuer.serial_number, "x"), issuer.not_valid_before_utc.isoformat(),
+                 issuer.not_valid_after_utc.isoformat()))
+            db.execute("INSERT INTO settings VALUES ('public_base_url','https://pki.example') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            db.execute("""INSERT INTO settings VALUES ('scep_est_config',?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (json.dumps({"enabled": True, "scep": True, "est": False, "validity_days": 30}),))
+            db.execute("""INSERT INTO enrollment_credentials
+                (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                ("scep-credential-123", "SCEP device", "scep", scep_est._credential_hash("scep", secret),
+                 1, str(template_id), json.dumps(["scep.example.com"]), 30,
+                 scep_est._stamp(), "2999-01-01T00:00:00Z"))
+            db.commit()
+        transaction_id, sender_nonce = "scep-transaction-reject-1", b"R" * 16
+        envelope = scep_est._cms_encrypt(csr, issuer)
+        request_attributes = [
+            cms.CMSAttribute({"type": cms.CMSAttributeType(scep_est.OID_MESSAGE_TYPE),
+                              "values": [core.PrintableString("19")]}),
+            cms.CMSAttribute({"type": cms.CMSAttributeType(scep_est.OID_TRANSACTION_ID),
+                              "values": [core.PrintableString(transaction_id)]}),
+            cms.CMSAttribute({"type": cms.CMSAttributeType(scep_est.OID_SENDER_NONCE),
+                              "values": [core.OctetString(sender_nonce)]}),
+        ]
+        pkcsreq = scep_est._cms_sign(envelope, client_signing_key, client_certificate,
+                                     content_type="enveloped_data", extra_attrs=request_attributes)
+        authority = {"id": 1, "role": "issuing", "state": "active", "revoked_at": None,
+                     "certificate_pem": issuer.public_bytes(serialization.Encoding.PEM).decode(),
+                     "parent_chain_pem": ""}
+        with patch("scep_est._issuer", return_value=(authority, issuer, issuer_key)):
+            response = self.client.post(
+                "/scep?operation=PKIOperation", base_url="https://pki.example",
+                data=pkcsreq, content_type="application/x-pki-message",
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.headers["Content-Type"].startswith("application/x-pki-message"))
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        signed = cms.ContentInfo.load(response.data, strict=True)["content"]
+        signer_info = signed["signer_infos"][0]
+        self.assertEqual(scep_est._cms_attribute(signer_info, scep_est.OID_MESSAGE_TYPE), "3")
+        self.assertEqual(scep_est._cms_attribute(signer_info, scep_est.OID_PKI_STATUS), "2")
+        self.assertEqual(scep_est._cms_attribute(signer_info, scep_est.OID_TRANSACTION_ID), transaction_id)
+        self.assertEqual(scep_est._cms_attribute(signer_info, scep_est.OID_RECIPIENT_NONCE), sender_nonce)
+        fail_info = scep_est._cms_attribute(signer_info, scep_est.OID_FAIL_INFO)
+        if isinstance(fail_info, bytes):
+            self.assertEqual(fail_info[0] & 0x20, 0x20)
+        else:
+            self.assertEqual(list(fail_info), [0, 0, 1])
+        issuer.public_key().verify(
+            signer_info["signature"].native, signer_info["signed_attrs"].untag().dump(),
+            padding.PKCS1v15(), hashes.SHA256(),
+        )
+        with self.app.app_context():
+            db = get_db()
+            self.assertIsNone(db.execute(
+                "SELECT used_at FROM enrollment_credentials WHERE protocol='scep'"
+            ).fetchone()["used_at"])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM certificates").fetchone()[0], 0)
+
     def test_certs_only_is_well_formed_cms_signed_data(self):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test CA")])

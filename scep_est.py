@@ -49,6 +49,14 @@ class EnrollmentAuditError(RuntimeError):
     pass
 
 
+class ScepRequestRejected(ValueError):
+    """A parsed PKCSReq was refused; carries the signed CertRep FAILURE reply."""
+
+    def __init__(self, message: str, certrep: bytes):
+        super().__init__(message)
+        self.certrep = certrep
+
+
 def _db():
     from app import get_db
     return get_db()
@@ -623,6 +631,21 @@ def _csr_challenge(csr_der):
     return found[0]
 
 
+def _scep_failure(transaction, nonce, certificate, key, fail_bit):
+    """RFC 8894 CertRep FAILURE: signed, unencrypted, echoing the transaction."""
+    attrs = [
+        cms.CMSAttribute({"type": cms.CMSAttributeType(OID_MESSAGE_TYPE), "values": [core.PrintableString("3")]}),
+        cms.CMSAttribute({"type": cms.CMSAttributeType(OID_PKI_STATUS), "values": [core.PrintableString("2")]}),
+        cms.CMSAttribute({"type": cms.CMSAttributeType(OID_TRANSACTION_ID), "values": [core.PrintableString(transaction)]}),
+        cms.CMSAttribute({"type": cms.CMSAttributeType(OID_RECIPIENT_NONCE), "values": [core.OctetString(nonce)]}),
+        cms.CMSAttribute({"type": cms.CMSAttributeType(OID_SENDER_NONCE),
+                          "values": [core.OctetString(secrets.token_bytes(16))]}),
+        cms.CMSAttribute({"type": cms.CMSAttributeType(OID_FAIL_INFO),
+                          "values": [core.BitString(tuple([0] * fail_bit + [1]))]}),
+    ]
+    return _cms_sign(b"Certificate request rejected.", key, certificate, content_type="data", extra_attrs=attrs)
+
+
 def _scep_request(body):
     signed, envelope, signer = _verify_signed_data(body)
     infos = signed["signer_infos"]
@@ -640,36 +663,44 @@ def _scep_request(body):
     if not authority:
         raise ValueError("No active issuing CA.")
     authority, certificate, key = _issuer(authority["id"])
-    plaintext = _decrypt_enveloped(envelope, key)
     try:
-        inner = _content_info(plaintext)
-        inner_content_type = inner["content_type"].native
-    except ValueError:
-        inner, inner_content_type = None, ""
-    if inner is None:
-        inner_content = plaintext
-    elif inner_content_type == "signed_data":
-        content_value = inner["content"]["encap_content_info"]["content"]
-        inner_content = content_value.native
-        if isinstance(inner_content, dict):
-            inner_content = content_value.untag().dump()
-    elif inner_content_type == "data":
-        inner_content = inner["content"].native
-    else:
-        inner_content = plaintext
-    if not isinstance(inner_content, bytes):
-        raise ValueError("PKCSReq CSR is malformed.")
-    csr = x509.load_der_x509_csr(inner_content)
-    if not csr.is_signature_valid:
-        raise ValueError("PKCSReq CSR signature is invalid.")
-    secret = _csr_challenge(inner_content)
-    row = _db().execute("""SELECT * FROM enrollment_credentials
-        WHERE protocol='scep' AND secret_hash=? AND revoked=0 AND used_at IS NULL AND expires>? LIMIT 1""",
-        (_credential_hash("scep", secret), _stamp())).fetchone()
-    if not row:
-        raise ValueError("SCEP challengePassword credential is invalid.")
-    if row["authority_id"] != authority["id"]:
-        raise ValueError("Credential is bound to a different issuing CA.")
+        plaintext = _decrypt_enveloped(envelope, key)
+        try:
+            inner = _content_info(plaintext)
+            inner_content_type = inner["content_type"].native
+        except ValueError:
+            inner, inner_content_type = None, ""
+        if inner is None:
+            inner_content = plaintext
+        elif inner_content_type == "signed_data":
+            content_value = inner["content"]["encap_content_info"]["content"]
+            inner_content = content_value.native
+            if isinstance(inner_content, dict):
+                inner_content = content_value.untag().dump()
+        elif inner_content_type == "data":
+            inner_content = inner["content"].native
+        else:
+            inner_content = plaintext
+        if not isinstance(inner_content, bytes):
+            raise ValueError("PKCSReq CSR is malformed.")
+        csr = x509.load_der_x509_csr(inner_content)
+        if not csr.is_signature_valid:
+            raise ValueError("PKCSReq CSR signature is invalid.")
+        secret = _csr_challenge(inner_content)
+    except (ValueError, TypeError) as error:
+        # Integrity failures answer with a signed CertRep badMessageCheck (bit 0).
+        raise ScepRequestRejected(str(error), _scep_failure(transaction, nonce, certificate, key, 0)) from error
+    try:
+        row = _db().execute("""SELECT * FROM enrollment_credentials
+            WHERE protocol='scep' AND secret_hash=? AND revoked=0 AND used_at IS NULL AND expires>? LIMIT 1""",
+            (_credential_hash("scep", secret), _stamp())).fetchone()
+        if not row:
+            raise ValueError("SCEP challengePassword credential is invalid.")
+        if row["authority_id"] != authority["id"]:
+            raise ValueError("Credential is bound to a different issuing CA.")
+    except ValueError as error:
+        # Policy failures answer with a signed CertRep badRequest (bit 2).
+        raise ScepRequestRejected(str(error), _scep_failure(transaction, nonce, certificate, key, 2)) from error
     return row, inner_content, transaction, nonce, signer, certificate, key
 
 
@@ -702,7 +733,7 @@ def _scep_success(row, csr, transaction, nonce, recipient, certificate, key):
 def scep_endpoint():
     operation = request.args.get("operation", "")
     if operation == "GetCACaps" and request.method == "GET":
-        return Response(b"AES\nSHA-256\nSCEPStandard\nPOSTPKIOperation\n", mimetype="text/plain",
+        return Response(b"AES\nDES3\nSHA-256\nSCEPStandard\nPOSTPKIOperation\n", mimetype="text/plain",
                         headers={"Cache-Control": "no-store"})
     if operation == "GetCACert" and request.method == "GET":
         from app import current_authority, authority_block_reason
@@ -738,6 +769,12 @@ def scep_endpoint():
     except EnrollmentRateLimitError:
         _db().rollback()
         return Response("Enrollment request limit exceeded.", status=429, headers={"Retry-After": "60", "Cache-Control": "no-store"})
+    except ScepRequestRejected as error:
+        # A parsed request answered per RFC 8894: a signed CertRep FAILURE that
+        # clients can complete their transaction state machine with.
+        _db().rollback()
+        current_app.logger.info("SCEP enrollment rejected: %s", error)
+        return Response(error.certrep, mimetype="application/x-pki-message", headers={"Cache-Control": "no-store"})
     except (ValueError, TypeError, KeyError, InvalidSignature, UnsupportedAlgorithm, sqlite3.Error) as error:
         _db().rollback()
         current_app.logger.info("SCEP enrollment rejected: %s", error)
