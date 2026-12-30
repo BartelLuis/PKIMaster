@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import secrets
 import shutil
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -8,10 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from asn1crypto import cms, core
+from asn1crypto import cms, core, x509 as asn1_x509
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
+from cryptography.hazmat.primitives import hashes, serialization, padding as symmetric_padding
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.ciphers import Cipher, modes
 from cryptography.x509.oid import NameOID
 from werkzeug.security import generate_password_hash
 
@@ -287,6 +290,80 @@ class ScepEstTests(unittest.TestCase):
         _, wrapped_content, _ = scep_est._verify_signed_data(certrep)
         self.assertEqual(scep_est._decrypt_enveloped(wrapped_content, key), payload)
         self.assertEqual(scep_est._decrypt_enveloped(envelope, key), payload)
+
+    def test_decrypt_enveloped_accepts_legacy_tripledes_envelopes(self):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test CA")])
+        now = datetime.now(UTC)
+        certificate = (
+            x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(now).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(True, False, True, False, False, False, False, None, None), critical=True)
+            .sign(key, hashes.SHA256())
+        )
+        payload = b"legacy 3DES SCEP round trip"
+        cek, iv = secrets.token_bytes(24), secrets.token_bytes(8)
+        padder = symmetric_padding.PKCS7(64).padder()
+        padded = padder.update(payload) + padder.finalize()
+        encryptor = Cipher(TripleDES(cek), modes.CBC(iv)).encryptor()
+        encrypted = encryptor.update(padded) + encryptor.finalize()
+        wrapped = key.public_key().encrypt(cek, padding.PKCS1v15())
+        issuer = asn1_x509.Certificate.load(certificate.public_bytes(serialization.Encoding.DER))
+        recipient = cms.RecipientInfo(name="ktri", value=cms.KeyTransRecipientInfo({
+            "version": "v0",
+            "rid": {"issuer_and_serial_number": {"issuer": issuer.issuer, "serial_number": certificate.serial_number}},
+            "key_encryption_algorithm": {"algorithm": "rsa"},
+            "encrypted_key": wrapped,
+        }))
+        envelope = cms.ContentInfo({"content_type": "enveloped_data", "content": cms.EnvelopedData({
+            "version": "v0", "recipient_infos": [recipient],
+            "encrypted_content_info": {
+                "content_type": "data",
+                "content_encryption_algorithm": {"algorithm": "tripledes_3key", "parameters": iv},
+                "encrypted_content": encrypted,
+            },
+        })}).dump()
+        self.assertEqual(scep_est._decrypt_enveloped(envelope, key), payload)
+
+    def test_verify_signed_data_accepts_ecdsa_with_sha384(self):
+        key = ec.generate_private_key(ec.SECP384R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "P-384 client")])
+        now = datetime.now(UTC)
+        certificate = (
+            x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(2).not_valid_before(now).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(True, False, True, False, False, False, False, None, None), critical=True)
+            .sign(key, hashes.SHA384())
+        )
+        payload = b"ecdsa p-384 signed content"
+        hasher = hashes.Hash(hashes.SHA384())
+        hasher.update(payload)
+        certificate_asn = asn1_x509.Certificate.load(certificate.public_bytes(serialization.Encoding.DER))
+        signed_attrs = cms.CMSAttributes([
+            cms.CMSAttribute({"type": "content_type", "values": ["data"]}),
+            cms.CMSAttribute({"type": "message_digest", "values": [hasher.finalize()]}),
+        ])
+        signature = key.sign(signed_attrs.untag().dump(), ec.ECDSA(hashes.SHA384()))
+        signer_info = cms.SignerInfo({
+            "version": "v1",
+            "sid": {"issuer_and_serial_number": {"issuer": certificate_asn.issuer, "serial_number": certificate.serial_number}},
+            "digest_algorithm": {"algorithm": "sha384"},
+            "signed_attrs": signed_attrs,
+            "signature_algorithm": {"algorithm": "sha384_ecdsa"},
+            "signature": signature,
+        })
+        signed = cms.SignedData({
+            "version": "v1", "digest_algorithms": [{"algorithm": "sha384"}],
+            "encap_content_info": {"content_type": "data", "content": payload},
+            "certificates": [cms.CertificateChoices(name="certificate", value=certificate_asn)],
+            "signer_infos": [signer_info],
+        })
+        encoded = cms.ContentInfo({"content_type": "signed_data", "content": signed}).dump()
+        _, content, signer = scep_est._verify_signed_data(encoded)
+        self.assertEqual(content, payload)
+        self.assertEqual(signer.serial_number, certificate.serial_number)
 
     def test_credential_secret_is_only_stored_as_hash_and_revocation_blocks_it(self):
         secret = "K" * 48

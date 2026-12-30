@@ -260,9 +260,11 @@ def _verify_signed_data(data):
         if digest is None:
             raise ValueError("Unsupported CMS digest algorithm.")
         algorithm = signer_info["signature_algorithm"]["algorithm"].native
+        ecdsa_digests = {"sha256_ecdsa": hashes.SHA256, "sha384_ecdsa": hashes.SHA384, "sha512_ecdsa": hashes.SHA512}
         if isinstance(key, rsa.RSAPublicKey) and algorithm == "rsassa_pkcs1v15":
             key.verify(signature, signed_bytes, padding.PKCS1v15(), digest)
-        elif isinstance(key, ec.EllipticCurvePublicKey) and algorithm == "sha256_ecdsa" and isinstance(digest, hashes.SHA256):
+        elif (isinstance(key, ec.EllipticCurvePublicKey) and algorithm in ecdsa_digests
+              and isinstance(digest, ecdsa_digests[algorithm])):
             key.verify(signature, signed_bytes, ec.ECDSA(digest))
         else:
             raise ValueError("Unsupported CMS signer key or signature algorithm.")
@@ -301,7 +303,7 @@ def _decrypt_enveloped(data, private_key):
     iv = encrypted_info["content_encryption_algorithm"]["parameters"].native
     ciphers = {
         "aes128_cbc": (algorithms.AES, 16), "aes192_cbc": (algorithms.AES, 24),
-        "aes256_cbc": (algorithms.AES, 32), "tripledes_3key": (TripleDES, 8),
+        "aes256_cbc": (algorithms.AES, 32), "tripledes_3key": (TripleDES, 24),
     }
     if algorithm not in ciphers:
         raise ValueError("Unsupported SCEP content-encryption algorithm.")
@@ -574,13 +576,17 @@ def _est_enroll():
         pem, chain = _issue(row, body)
         _consume(row)
         db.execute("INSERT INTO enrollment_replays VALUES ('est',?,?)", (fingerprint, _stamp()))
+        # Replay rows outlive their one-use credentials by design; keep a bounded horizon.
+        db.execute("DELETE FROM enrollment_replays WHERE created_at <= ?",
+                   (_stamp(datetime.now(UTC) - timedelta(days=366)),))
         db.commit()
         return _est_response(pem, chain)
     except RequestEntityTooLarge:
         raise
     except EnrollmentAuditError as error:
         _db().rollback()
-        return Response(str(error), status=503, headers={"Cache-Control": "no-store"})
+        current_app.logger.error("EST enrollment blocked by the audit integrity check: %s", error)
+        return Response("Audit integrity check failed; enrollment is disabled.", status=503, headers={"Cache-Control": "no-store"})
     except EnrollmentRateLimitError:
         _db().rollback()
         return Response("Enrollment request limit exceeded.", status=429, headers={"Retry-After": "60", "Cache-Control": "no-store"})
@@ -675,6 +681,8 @@ def _scep_success(row, csr, transaction, nonce, recipient, certificate, key):
     pem, chain = _issue(row, csr)
     _consume(row)
     db.execute("INSERT INTO enrollment_replays VALUES ('scep',?,?)", (transaction, _stamp()))
+    db.execute("DELETE FROM enrollment_replays WHERE created_at <= ?",
+               (_stamp(datetime.now(UTC) - timedelta(days=366)),))
     certificate_only = _cms_certificates_only([x509.load_pem_x509_certificate(pem.encode()), *chain])
     encrypted = _cms_encrypt(certificate_only, recipient)
     attrs = [
@@ -725,7 +733,8 @@ def scep_endpoint():
         raise
     except EnrollmentAuditError as error:
         _db().rollback()
-        return Response(str(error), status=503, headers={"Cache-Control": "no-store"})
+        current_app.logger.error("SCEP enrollment blocked by the audit integrity check: %s", error)
+        return Response("Audit integrity check failed; enrollment is disabled.", status=503, headers={"Cache-Control": "no-store"})
     except EnrollmentRateLimitError:
         _db().rollback()
         return Response("Enrollment request limit exceeded.", status=429, headers={"Retry-After": "60", "Cache-Control": "no-store"})
