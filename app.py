@@ -755,6 +755,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.get("/crl/<int:authority_id>.crl")
     def download_crl(authority_id: int) -> Response:
         db = get_db()
+        if not 0 < authority_id <= 9223372036854775807:
+            return Response("Not found", status=404)
 
         def crl_response(der: bytes) -> Response:
             as_pem = request.args.get("format") == "pem"
