@@ -1,3 +1,18 @@
+pkimaster (0.8.0-1) trixie; urgency=medium
+
+  * Add an RFC 6960 OCSP responder for issued certificates with nonce echo and signed error responses.
+  * Add EST /simplerenew and SCEP RenewalReq renewal with proof of possession and successor chains.
+  * Add a renewal queue that surfaces expiring certificates most urgent first.
+  * Append every issuance to a public transparency log with signed Merkle checkpoints.
+  * Publish issued certificates into LDAP or Active Directory account attributes.
+  * Export the audit chain forensically with per-event MACs and an independent verifier.
+  * Optionally enable per-passkey passwordless sign-in behind fresh TOTP re-authentication.
+  * Require four-eyes approval for external authentication settings and reject legacy SHA-256 enrollment credentials.
+  * Answer rejected SCEP requests with signed RFC 8894 failure responses and advertise DES3/Renewal.
+  * Harden responses (HSTS), audit skips for pre-sign-in endpoints, anonymous CRL cache reads and fixed re-auth messages.
+
+ -- PKIMaster maintainers <maintainers@pkimaster.de>  Thu, 31 Dec 2026 01:00:00 +0100
+
 pkimaster (0.7.2-1) trixie; urgency=medium
 
   * Discover parent CRLs from CDP URLs in the signed CA certificate chain.

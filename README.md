@@ -12,10 +12,26 @@ PKIMaster is a private PKI for Debian 13, installed as an APT package and config
 
 **BSI is the target operating baseline, not a certification claim.** See the [BSI readiness matrix and remaining gaps](docs/BSI-READINESS.md) before evaluating production use. Approved hardware selection, complete separation of trusted roles, protected external audit retention and operational certification remain deployment requirements.
 
+## New in 0.8.0
+
+Seven major capabilities and a broad hardening pass:
+
+- **OCSP responses (RFC 6960):** anonymous `GET/POST /ocsp` answers signed good, revoked and unknown statuses from the same key backends, echoing nonces.
+- **Protocol renewals:** EST `/simplerenew` and SCEP `RenewalReq` renew devices in place with proof of possession of the existing key; every renewal links into the immutable predecessor/successor chain.
+- **Renewal queue:** a console worklist of expiring certificates (7/30/90/365-day horizons), most urgent first, with direct access to the guided renewal.
+- **Issuance transparency log:** each issued certificate appends a public hash-chained leaf; the Merkle root is signed after every append and `scripts/verify-transparency.py` verifies inclusion independently.
+- **Directory publication:** publish certificates into LDAP/Active Directory `userCertificate` attributes over StartTLS/LDAPS with an encrypted service account.
+- **Forensic audit export:** administrators can export the audit chain including per-event MACs (`?forensic=1`), SIEM shippers poll incrementally (`?since=N`), and `scripts/verify-audit-export.py` verifies any export.
+- **Passwordless passkeys:** optionally allow a user-verified passkey to sign in without password or TOTP (per-passkey opt-in behind a fresh authenticator code).
+
+Hardening: four-eyes approval now actually gates external authentication settings; approval secret commitments use peppered scrypt; anonymous CRL fetches no longer hold the write lock; HTTPS uploads get a single generic rejection message; pre-sign-in endpoints no longer pay an audit-chain walk; SCEP failures answer with signed RFC 8894 `CertRep` responses and `GetCACaps` advertises `DES3`/`Renewal`; responses carry HSTS.
+
+> **Migration:** re-issue enrollment credentials created before this release (legacy SHA-256 rows are rejected), and re-create four-eyes approval requests that were pending during the upgrade (their secret commitments use the new peppered scrypt format).
+
 ## New in 0.7.2
 
 Retrieve parent CRLs directly from the **CRL Distribution Points (CDP)** in the
-signed CA certificate chain. Use **Parent revocation status → Fetch parent CRLs
+signed CA certificate chain. Use **Parent revocation status â†’ Fetch parent CRLs
 via CDP** for a manual refresh, or select certificate CDPs under **Automation**
 for scheduled retrieval. HTTP(S) endpoints can return DER or PEM CRLs;
 alternative locations are tried when a source fails validation or is unavailable.
@@ -102,7 +118,7 @@ flowchart LR
   Issuing -->|Issue certificates| Services["Applications and devices"]
 ```
 
-MultiCA is disabled by default. An administrator enables it in **Settings**, then can create and manage multiple independent local CAs. Certificates, CRLs, audit history and signing keys remain bound to the selected CA. Certificate issuance and renewal let an administrator choose an active Issuing CA. Select a default local CA in **Settings** for integrations or other operations that do not carry an explicit CA ID; if no valid default is configured, those operations fail closed. MultiCA does not host a local Root → Intermediate → Issuing hierarchy: parent CAs still run on separate servers and exchange CSRs, signed certificates, public chains and CRLs. Parent servers retain only the public certificates they issue for remote CAs. Standalone CA private-key downloads are forbidden; encrypted disaster-recovery backups include locally stored CA material.
+MultiCA is disabled by default. An administrator enables it in **Settings**, then can create and manage multiple independent local CAs. Certificates, CRLs, audit history and signing keys remain bound to the selected CA. Certificate issuance and renewal let an administrator choose an active Issuing CA. Select a default local CA in **Settings** for integrations or other operations that do not carry an explicit CA ID; if no valid default is configured, those operations fail closed. MultiCA does not host a local Root â†’ Intermediate â†’ Issuing hierarchy: parent CAs still run on separate servers and exchange CSRs, signed certificates, public chains and CRLs. Parent servers retain only the public certificates they issue for remote CAs. Standalone CA private-key downloads are forbidden; encrypted disaster-recovery backups include locally stored CA material.
 
 Without MultiCA, revoke the current CA before initializing a replacement on the same host. With MultiCA, new CAs can be initialized alongside existing ones. The **Revoked CA archive** retains revoked authorities, their issued certificates, signing requests and public download URLs. Each new CA gets its own identity and key; existing certificates stay associated with their original issuer. Revocation remains permanent. Continue distributing each CA's CRL and arrange parent revocation or removal of root trust as appropriate.
 
@@ -168,14 +184,14 @@ The source limits trust to this repository's key using `Signed-By` and stays on 
 
 ```sh
 apt list --all-versions pkimaster
-apt download pkimaster=0.7.2-1
+apt download pkimaster=0.8.0-1
 ```
 
-Alternatively, download the `.deb` from [GitHub Releases](https://github.com/BartelLuis/PKIMaster/releases/latest): [`pkimaster_0.7.2-1_all.deb`](https://github.com/BartelLuis/PKIMaster/releases/download/v0.7.2/pkimaster_0.7.2-1_all.deb). Release assets also include `SHA256SUMS` and build metadata. All published release files are also available in the [repository download archive](https://repo.bartel.sh/releases/pkimaster/). From the download directory:
+Alternatively, download the `.deb` from [GitHub Releases](https://github.com/BartelLuis/PKIMaster/releases/latest): [`pkimaster_0.8.0-1_all.deb`](https://github.com/BartelLuis/PKIMaster/releases/download/v0.8.0/pkimaster_0.8.0-1_all.deb). Release assets also include `SHA256SUMS` and build metadata. All published release files are also available in the [repository download archive](https://repo.bartel.sh/releases/pkimaster/). From the download directory:
 
 ```sh
 sudo apt update
-sudo apt install ./pkimaster_0.7.2-1_all.deb
+sudo apt install ./pkimaster_0.8.0-1_all.deb
 ```
 
 To build from source, run the following from a checkout on Debian 13 (the build runs the application tests):
@@ -184,7 +200,7 @@ To build from source, run the following from a checkout on Debian 13 (the build 
 sudo apt update
 sudo apt install build-essential debhelper python3 python3-flask python3-cryptography python3-werkzeug gunicorn python3-jwt python3-ldap3 python3-requests python3-asn1crypto python3-paramiko python3-segno python3-dnspython python3-fido2 python3-pykcs11 softhsm2
 sh scripts/build-deb.sh
-sudo apt install ./dist/pkimaster_0.7.2-1_all.deb
+sudo apt install ./dist/pkimaster_0.8.0-1_all.deb
 ```
 
 The package installs a systemd service running as the dedicated `_pkimaster` system user. Python dependencies come from Debian; installation does not run pip or download Python packages. Both installation methods resolve dependencies using your configured Debian repositories.
@@ -380,7 +396,7 @@ Use **Authentication** to select local accounts, LDAP (LDAPS or mandatory StartT
 
 Use **Key storage** before initializing the CA to choose encrypted software keys, PKCS#11/SoftHSM or Azure Key Vault. SoftHSM tokens can be initialized through the browser. Azure supports software-backed RSA and hardware-backed RSA-HSM, with an exact key version and public-key fingerprint pinned to the CA. Credentials are encrypted and can be replaced after proving access to the same key. The provider cannot be changed for an existing CA, and a provider outage never falls back to a software key.
 
-Fresh installations bind to `0.0.0.0`; upgrades do not change an existing listener. Upload a trusted server certificate and matching unencrypted PEM key, then choose the server's IP address or `0.0.0.0`/`::` and an unprivileged port (1024–65535). Use `127.0.0.1` or `::1` if you prefer local access only. The packaged service applies listener and TLS changes automatically within a few seconds; reconnect at the saved address and port. Firewall and DNS administration remain part of the host/network deployment.
+Fresh installations bind to `0.0.0.0`; upgrades do not change an existing listener. Upload a trusted server certificate and matching unencrypted PEM key, then choose the server's IP address or `0.0.0.0`/`::` and an unprivileged port (1024â€“65535). Use `127.0.0.1` or `::1` if you prefer local access only. The packaged service applies listener and TLS changes automatically within a few seconds; reconnect at the saved address and port. Firewall and DNS administration remain part of the host/network deployment.
 
 Use **CRL & AIA publication** to configure public CRL and issuer-certificate URLs and an optional **SFTP destination**. PKIMaster pushes `ca.crl` (DER), `ca.cer` (DER) and `chain.pem` into a dedicated remote directory. The destination web server serves these public files over HTTP(S); SFTP is the upload transport. Pin the SSH host key and use a dedicated password or SSH key, stored encrypted through the browser. No CA private keys leave the signing provider. See the [SFTP setup and operating guide](docs/PUBLICATION.md).
 
@@ -388,7 +404,7 @@ New subordinate and end-entity certificates embed the configured CRL distributio
 
 The APT package includes a publication timer that checks every minute. Revocations queue an updated CRL, and enabled publication renews CRLs before expiry even without browser traffic. Uploads use temporary files and atomic replacement, with the CRL replaced last. Failed uploads remain queued with bounded retry delays and visible status; revocation remains committed locally. Automatic publication requires the CA host and signing provider to be online. Offline Roots need scheduled ceremonies before CRL expiry.
 
-Use **Parent revocation status → Fetch parent CRLs via CDP** on the CA details or dashboard to retrieve parent CRLs from the signed certificate chain. Each child certificate supplies its issuer's CRL locations. HTTP(S) retrieval supports DER and PEM, verifies signatures and freshness, and rejects older CRLs. A verified revocation permanently blocks the local CA. Manual PEM import remains available for offline parents or certificates without supported CDP locations.
+Use **Parent revocation status â†’ Fetch parent CRLs via CDP** on the CA details or dashboard to retrieve parent CRLs from the signed certificate chain. Each child certificate supplies its issuer's CRL locations. HTTP(S) retrieval supports DER and PEM, verifies signatures and freshness, and rejects older CRLs. A verified revocation permanently blocks the local CA. Manual PEM import remains available for offline parents or certificates without supported CDP locations.
 
 Use **Automation** to schedule parent-CRL retrieval from certificate CDPs or explicit URLs, encrypted backups and external audit delivery. Existing manually configured parent URLs remain unchanged. Each job has its own interval and last-success/error status. The automation timer checks due jobs every five minutes; failures retry with backoff and appear in Monitoring. Configuration changes and manual network retrieval require a fresh TOTP code. See the [automation guide](docs/AUTOMATION.md) for recovery keys, SFTP setup, retention and trust boundaries.
 
@@ -488,7 +504,7 @@ The workflows under `.github/workflows/` provide these checks on pull requests a
 
 | Workflow | Checks and artifacts |
 | --- | --- |
-| Python CI | Tests on Python 3.11–3.14 on Linux and Python 3.14 on Windows, coverage reports, Python correctness checks, workflow/Dependabot schema validation, actionlint, ShellCheck, wheel/source builds, and installation outside the checkout |
+| Python CI | Tests on Python 3.11â€“3.14 on Linux and Python 3.14 on Windows, coverage reports, Python correctness checks, workflow/Dependabot schema validation, actionlint, ShellCheck, wheel/source builds, and installation outside the checkout |
 | Security | CodeQL analysis of Python and GitHub Actions, plus separate strict vulnerability audits of application and CI dependencies |
 | Debian package | Debian 13 build and complete test suite, package metadata/file/permission checks, HTTPS installation and upgrade smoke tests, `.deb`/build metadata/checksums, and diagnostic logs |
 
