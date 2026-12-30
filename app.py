@@ -755,6 +755,29 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.get("/crl/<int:authority_id>.crl")
     def download_crl(authority_id: int) -> Response:
         db = get_db()
+
+        def crl_response(der: bytes) -> Response:
+            as_pem = request.args.get("format") == "pem"
+            body = x509.load_der_x509_crl(der).public_bytes(serialization.Encoding.PEM) if as_pem else der
+            response = Response(body, mimetype="application/x-pem-file" if as_pem else "application/pkix-crl")
+            extension = ".crl.pem" if as_pem else ".crl"
+            response.headers["Content-Disposition"] = f'attachment; filename="authority-{authority_id}{extension}"'
+            # Revalidate every request: a newly recorded revocation invalidates the cached CRL immediately.
+            response.headers["Cache-Control"] = "no-cache"
+            return response
+
+        # Anonymous relying parties poll this endpoint at scale. Serve a current
+        # cached CRL from an unlocked read so polling cannot hold the global write
+        # lock; regenerating or revoking straddles a commit falls through to the
+        # locking flow below and serializes with administrative transactions.
+        cached = db.execute("SELECT der,next_update FROM crls WHERE authority_id=?", (authority_id,)).fetchone()
+        if cached is not None and cached["next_update"]:
+            try:
+                fresh = datetime.fromisoformat(cached["next_update"]) > datetime.now(UTC)
+            except ValueError:
+                fresh = False
+            if fresh:
+                return crl_response(cached["der"])
         db.execute("BEGIN IMMEDIATE")
         authority = get_authority(authority_id)
         if authority is None:
@@ -770,14 +793,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             db.rollback()
             current_app.logger.warning("CRL publication failed for authority %s: %s", authority_id, error)
             return Response("The CRL could not be generated.", status=409)
-        as_pem = request.args.get("format") == "pem"
-        body = x509.load_der_x509_crl(der).public_bytes(serialization.Encoding.PEM) if as_pem else der
-        response = Response(body, mimetype="application/x-pem-file" if as_pem else "application/pkix-crl")
-        extension = ".crl.pem" if as_pem else ".crl"
-        response.headers["Content-Disposition"] = f'attachment; filename="authority-{authority_id}{extension}"'
-        # Revalidate every request: a newly recorded revocation invalidates the cached CRL immediately.
-        response.headers["Cache-Control"] = "no-cache"
-        return response
+        return crl_response(der)
 
     def download_key(record: sqlite3.Row, kind: str, name: str) -> Response:
         if not key_download_enabled():
