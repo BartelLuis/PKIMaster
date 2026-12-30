@@ -20,8 +20,16 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <input type="hidden" name="credential_id" value="{{ credential.id|lower }}">
     <strong>{{ credential.label }}</strong><span class="muted">Added {{ credential.created_at }}</span>
+    <span class="pill {{ 'status-active' if credential.passwordless else '' }}">{{ 'Sign-in enabled' if credential.passwordless else 'Second factor only' }}</span>
     <label>Current authenticator code <input name="totp_code" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" required></label>
     <button class="secondary" type="submit">Remove passkey</button>
+  </form>
+  <form method="post" action="{{ url_for('passkeys.toggle_signin') }}" class="form-card">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="credential_id" value="{{ credential.id|lower }}">
+    <label>Current authenticator code <input name="totp_code" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" required></label>
+    <button class="button-secondary" type="submit" {% if not signin_enabled %}disabled{% endif %}>{{ 'Allow passwordless sign-in' if not credential.passwordless else 'Withdraw passwordless sign-in' }}</button>
+    {% if not signin_enabled %}<p class="form-hint">An administrator must enable passwordless sign-in in Settings first.</p>{% endif %}
   </form>
   {% endfor %}
   {% else %}

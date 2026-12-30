@@ -40,6 +40,7 @@ DEFAULT_SETTINGS = {
     "require_dual_approval": "false",
     "multi_ca_enabled": "false",
     "default_authority_id": "",
+    "passkey_signin": "false",
 }
 ROLES = {"admin", "operator", "auditor"}
 enterprise = Blueprint("enterprise", __name__)
@@ -255,6 +256,7 @@ def _settings_from_form() -> dict[str, str]:
     values["allow_key_export"] = "true" if request.form.get("allow_key_export") == "on" else "false"
     values["require_dual_approval"] = "true" if request.form.get("require_dual_approval") == "on" else "false"
     values["multi_ca_enabled"] = "true" if request.form.get("multi_ca_enabled") == "on" else "false"
+    values["passkey_signin"] = "true" if request.form.get("passkey_signin") == "on" else "false"
     default_authority_id = request.form.get("default_authority_id", "").strip()
     if default_authority_id:
         if not default_authority_id.isascii() or not default_authority_id.isdigit() or len(default_authority_id) > 18:
@@ -468,7 +470,8 @@ def init_enterprise(app) -> None:
                 app.permanent_session_lifetime = timedelta(seconds=timeout)
             else:
                 session.clear()
-        anonymous_endpoints = {"enterprise.login", "identity.oidc_start", "identity.oidc_callback"}
+        anonymous_endpoints = {"enterprise.login", "identity.oidc_start", "identity.oidc_callback",
+                               "passkeys.passwordless_begin", "passkeys.passwordless_complete"}
         if installed and not g.user and endpoint not in anonymous_endpoints:
             return redirect(url_for("enterprise.login"))
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -498,7 +501,8 @@ def init_enterprise(app) -> None:
         known_mutations = admin_endpoints | operator_endpoints | factor_endpoints | {
             "enterprise.setup", "enterprise.login", "enterprise.password", "identity.oidc_start",
             "mfa.account", "backup.restore", "passkeys.register_begin", "passkeys.register_complete",
-            "passkeys.remove",
+            "passkeys.remove", "passkeys.toggle_signin", "passkeys.passwordless_begin",
+            "passkeys.passwordless_complete",
         }
         if request.method not in {"GET", "HEAD", "OPTIONS"} and endpoint not in known_mutations:
             abort(403)

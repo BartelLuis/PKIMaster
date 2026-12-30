@@ -243,7 +243,8 @@ def create_app(test_config: dict | None = None) -> Flask:
         # still verifies the complete chain before it may mutate anything.
         if (request.method not in {"GET", "HEAD", "OPTIONS"}
                 and request.blueprint not in {"acme_protocol", "scep_protocol", "est_protocol", "ocsp"}
-                and request.endpoint not in {"enterprise.login", "mfa.challenge", "mfa.recover", "identity.oidc_callback"}):
+                and request.endpoint not in {"enterprise.login", "mfa.challenge", "mfa.recover", "identity.oidc_callback",
+                                            "passkeys.passwordless_begin", "passkeys.passwordless_complete"}):
             try:
                 verify_chain(get_db(), app.config["KEY_ENCRYPTION_SECRET"])
             except AuditIntegrityError:

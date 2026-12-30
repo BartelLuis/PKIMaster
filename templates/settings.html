@@ -20,6 +20,8 @@
       <p class="form-hint">When enabled, the requester cannot approve their own action. At least two active administrators with MFA are required. File uploads must be supplied again by the reviewing administrator and must match the request.</p>
       <label class="checkbox-label"><input name="multi_ca_enabled" type="checkbox" {% if settings.multi_ca_enabled %}checked{% endif %}> Enable MultiCA mode</label>
       <p class="form-hint">Disabled by default. When enabled, this installation can maintain multiple independent local CAs. It does not host local parent-child CA hierarchies.</p>
+      <label class="checkbox-label"><input name="passkey_signin" type="checkbox" {% if settings.passkey_signin %}checked{% endif %}> Offer passwordless passkey sign-in</label>
+      <p class="form-hint">Users opt in per passkey under Account security. A user-verified passkey signs the user in without password or TOTP; passwords, recovery codes and administrator lockouts remain fully available.</p>
       <label>Default local CA for operations without an explicit CA selection
         <select name="default_authority_id">
           <option value="">No default — require explicit selection</option>

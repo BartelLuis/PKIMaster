@@ -45,9 +45,13 @@ def init_passkeys(app) -> None:
             credential_data BLOB NOT NULL,
             sign_count INTEGER NOT NULL DEFAULT 0,
             label TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            passwordless INTEGER NOT NULL DEFAULT 0
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS passkey_credentials_user ON passkey_credentials(user_id, created_at)")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(passkey_credentials)")}
+        if "passwordless" not in columns:
+            db.execute("ALTER TABLE passkey_credentials ADD COLUMN passwordless INTEGER NOT NULL DEFAULT 0")
     app.register_blueprint(passkeys)
 
 
@@ -116,9 +120,10 @@ def _options_response(options) -> Response:
 @require_roles("admin", "operator", "auditor")
 def manage():
     db = _db()
-    rows = db.execute("""SELECT hex(credential_id) AS id,label,created_at
+    rows = db.execute("""SELECT hex(credential_id) AS id,label,created_at,passwordless
         FROM passkey_credentials WHERE user_id=? ORDER BY created_at""", (g.user["id"],)).fetchall()
-    return render_template("passkeys.html", title="Passkeys", credentials=rows)
+    return render_template("passkeys.html", title="Passkeys", credentials=rows,
+                           signin_enabled=str(get_setting("passkey_signin", "false")).lower() == "true")
 
 
 @passkeys.post("/account/security/passkeys/register/begin")
@@ -195,6 +200,129 @@ def register_complete():
         db.rollback()
         current_app.logger.exception("Passkey registration could not be completed")
         return jsonify(error="The passkey could not be registered."), 400
+
+
+@passkeys.post("/account/security/passkeys/allow-signin")
+@require_roles("admin", "operator", "auditor")
+def toggle_signin():
+    from app import get_db
+    from mfa import MfaReauthenticationError, verify_reauthentication
+    db = get_db()
+    try:
+        identifier = request.form.get("credential_id", "")
+        if len(identifier) != 64 or any(character not in "0123456789abcdefABCDEF" for character in identifier):
+            raise ValueError("Select a valid passkey.")
+        db.execute("BEGIN IMMEDIATE")
+        verify_reauthentication(db, request.form.get("totp_code", "").strip())
+        current = db.execute("SELECT passwordless FROM passkey_credentials WHERE credential_id=? AND user_id=?",
+                             (bytes.fromhex(identifier), g.user["id"])).fetchone()
+        if current is None:
+            raise ValueError("That passkey no longer exists.")
+        toggled = 0 if current["passwordless"] else 1
+        db.execute("UPDATE passkey_credentials SET passwordless=? WHERE credential_id=? AND user_id=?",
+                   (toggled, bytes.fromhex(identifier), g.user["id"]))
+        audit_event("user.passkey_signin_" + ("allowed" if toggled else "withdrawn"),
+                    "user", str(g.user["id"]), "credential=" + identifier)
+        db.commit()
+        flash("Passwordless sign-in " + ("enabled" if toggled else "disabled") + " for this passkey.", "success")
+    except MfaReauthenticationError as error:
+        db.rollback()
+        current_app.logger.info("Passkey sign-in toggle re-authentication failed: %s", error)
+        flash(_REAUTH_MESSAGES.get(error.status_code, _REAUTH_MESSAGES[401]), "error")
+        return redirect(url_for("passkeys.manage")), error.status_code
+    except (ValueError, sqlite3.Error) as error:
+        db.rollback()
+        flash(str(error) if isinstance(error, ValueError) else "The passkey could not be updated.", "error")
+    return redirect(url_for("passkeys.manage"))
+
+
+@passkeys.post("/auth/passkey/begin")
+def passwordless_begin():
+    """Username-less sign-in ceremony over all passkeys opted in for sign-in."""
+    from app import get_db
+    db = get_db()
+    try:
+        if not request.is_secure:
+            raise ValueError("Passkey ceremonies require HTTPS.")
+        if str(get_setting("passkey_signin", "false")).lower() != "true":
+            return jsonify(error="Passwordless sign-in is not enabled for this server."), 404
+        rows = db.execute("""SELECT credential_data FROM passkey_credentials c
+            JOIN users u ON u.id=c.user_id WHERE c.passwordless=1 AND u.active=1""").fetchall()
+        if not rows:
+            return jsonify(error="No passkey is enabled for passwordless sign-in."), 404
+        try:
+            credentials = [AttestedCredentialData(bytes(row["credential_data"])) for row in rows]
+        except (ValueError, TypeError) as error:
+            current_app.logger.error("Stored passkey data could not be decoded for sign-in")
+            raise RuntimeError("A stored passkey is invalid.") from error
+        options, state = _server().authenticate_begin(
+            credentials=credentials, user_verification=UserVerificationRequirement.REQUIRED)
+        session["passkey_signin_state"] = {"created": int(time.time()), "state": state}
+        return _options_response(options)
+    except (ValueError, RuntimeError) as error:
+        current_app.logger.info("Passwordless sign-in could not start: %s", error)
+        return jsonify(error="The passkey request could not be completed."), 400
+
+
+@passkeys.post("/auth/passkey/complete")
+def passwordless_complete():
+    from app import get_db
+    from fido2.utils import websafe_decode
+    from mfa import _failure, _throttle, _verified_session
+    db = get_db()
+    try:
+        if not request.is_secure:
+            raise ValueError("Passkey ceremonies require HTTPS.")
+        raw = request.form.get("credential_json", "")
+        if not raw or len(raw) > 65536:
+            raise ValueError("The passkey response is invalid.")
+        response = json.loads(raw)
+        state = session.pop("passkey_signin_state", None)
+        if (not isinstance(state, dict) or type(state.get("created")) is not int
+                or not 0 <= int(time.time()) - state["created"] <= CEREMONY_SECONDS
+                or not isinstance(state.get("state"), dict)):
+            raise ValueError("The passkey request expired. Start again.")
+        identifier = websafe_decode(response.get("id", ""))
+        saved = db.execute("""SELECT c.*, u.username FROM passkey_credentials c
+            JOIN users u ON u.id=c.user_id WHERE c.credential_id=? AND c.passwordless=1 AND u.active=1""",
+            (identifier,)).fetchone()
+        if not saved:
+            raise ValueError("This passkey cannot sign in.")
+        db.execute("BEGIN IMMEDIATE")
+        user = db.execute("SELECT * FROM users WHERE id=? AND active=1", (saved["user_id"],)).fetchone()
+        buckets, entries, blocked = _throttle(db, user["id"], int(time.time()))
+        if blocked:
+            db.commit()
+            return jsonify(error="Too many authentication attempts. Try again later."), 429
+        credential = AttestedCredentialData(bytes(saved["credential_data"]))
+        server = _server()
+        verified = server.authenticate_complete(state["state"], [credential], response)
+        assertion = AuthenticationResponse.from_dict(response)
+        count = assertion.response.authenticator_data.counter
+        if (count != 0 and count <= saved["sign_count"]) or verified.credential_id != credential.credential_id:
+            raise ValueError("The authenticator counter is invalid or replayed.")
+        db.execute("UPDATE passkey_credentials SET sign_count=? WHERE credential_id=? AND user_id=?",
+                   (max(count, saved["sign_count"]), credential.credential_id, user["id"]))
+        db.execute("DELETE FROM login_throttles WHERE bucket=?", (buckets[0],))
+        audit_event("session.login", "user", str(user["id"]), "Passwordless WebAuthn passkey verified")
+        db.commit()
+        _verified_session(user, int(time.time()))
+        return jsonify(redirect=url_for("index"))
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError, RuntimeError, sqlite3.Error) as error:
+        if db.in_transaction and not isinstance(error, (json.JSONDecodeError, TypeError)):
+            user = getattr(saved, "user_id", None) if not isinstance(error, sqlite3.Error) else None
+            if user:
+                row = db.execute("SELECT * FROM users WHERE id=? AND active=1", (user,)).fetchone()
+                if row:
+                    buckets, entries, blocked = _throttle(db, row["id"], int(time.time()))
+                    if not blocked:
+                        _failure(db, audit_event, row, buckets, entries, int(time.time()))
+                    else:
+                        db.commit()
+            else:
+                db.rollback()
+        current_app.logger.info("Passwordless passkey sign-in failed")
+        return jsonify(error="Passkey sign-in failed. Try the button again or use your password."), 401
 
 
 @passkeys.post("/account/security/passkeys/remove")

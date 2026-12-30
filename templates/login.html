@@ -38,6 +38,15 @@
     <button type="submit">{{ 'Emergency local admin sign-in' if auth_mode == 'oidc' else 'Continue to authenticator' }}</button>
   </form>
   {% endif %}
+  {% if settings.passkey_signin %}
+  <div class="auth-divider">Passkey</div>
+  <button type="button" data-passkey-auth
+          data-begin-url="{{ url_for('passkeys.passwordless_begin') }}"
+          data-complete-url="{{ url_for('passkeys.passwordless_complete') }}">Sign in with a passkey</button>
+  <p class="form-hint" data-passkey-message role="status">A user-verified passkey signs you in without a password.</p>
+  <input id="passkey-csrf" type="hidden" value="{{ csrf_token() }}">
+  {% endif %}
 </section>
+<script src="{{ url_for('static', filename='js/passkeys.js') }}" defer></script>
 {% endif %}
 {% endblock %}

@@ -1,5 +1,6 @@
-"""WebAuthn enrollment and password-plus-passkey sign-in integration."""
+﻿"""WebAuthn enrollment and password-plus-passkey sign-in integration."""
 from datetime import UTC, datetime
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import re
@@ -153,6 +154,103 @@ class PasskeyTests(unittest.TestCase):
         self.assertEqual(failed.status_code, 400)
         self.assertEqual(failed.json["error"], "The passkey request could not be completed.")
         self.assertNotIn("internal WebAuthn details", failed.get_data(as_text=True))
+
+    def _enable_signin(self, credential, *, enabled=True, code=None, counter=None):
+        with self.app.app_context():
+            get_db().execute("INSERT INTO settings VALUES ('passkey_signin',?)"
+                             " ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("true",))
+            if credential is not None:
+                get_db().execute("UPDATE passkey_credentials SET passwordless=? WHERE credential_id=?",
+                                 (1 if enabled else 0, credential.credential_id))
+            get_db().commit()
+
+    def test_passwordless_sign_in_skips_password_and_totp(self):
+        from fido2.utils import websafe_encode
+        credential = self._credential()
+        with self.app.app_context():
+            get_db().execute("""INSERT INTO passkey_credentials
+                (credential_id,user_id,credential_data,sign_count,label,created_at,passwordless)
+                VALUES (?,1,?,0,'Phone',?,1)""",
+                (credential.credential_id, bytes(credential), datetime.now(UTC).isoformat()))
+            get_db().execute("INSERT INTO settings VALUES ('passkey_signin','true')"
+                             " ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            get_db().commit()
+        visitor = self.app.test_client()
+        token = self._token(visitor, "/login")
+        login_page = visitor.get("/login", base_url=self.base_url)
+        self.assertIn(b"Sign in with a passkey", login_page.data)
+        begin = visitor.post("/auth/passkey/begin", base_url=self.base_url, data={"csrf_token": token})
+        self.assertEqual(begin.status_code, 200, begin.data)
+        self.assertEqual(begin.json["rpId"], "localhost")
+        self.assertEqual([item["id"] for item in begin.json["allowCredentials"]],
+                         [websafe_encode(credential.credential_id).rstrip("=")])
+        fake_server = SimpleNamespace(authenticate_complete=lambda state, creds, response:
+                                      SimpleNamespace(credential_id=credential.credential_id))
+        counter = SimpleNamespace(counter=1)
+        parsed_response = SimpleNamespace(response=SimpleNamespace(authenticator_data=counter))
+        with patch("passkeys._server", return_value=fake_server), patch(
+                "passkeys.AuthenticationResponse.from_dict", return_value=parsed_response):
+            completed = visitor.post("/auth/passkey/complete", base_url=self.base_url, data={
+                "csrf_token": token,
+                "credential_json": json.dumps(
+                    {"id": begin.json["allowCredentials"][0]["id"], "type": "public-key"}),
+            })
+        self.assertEqual(completed.status_code, 200, completed.data)
+        self.assertEqual(completed.json["redirect"], "/")
+        home = visitor.get("/", base_url=self.base_url, follow_redirects=False)
+        self.assertEqual(home.status_code, 200, home.data)
+        with self.app.app_context():
+            self.assertEqual(get_db().execute(
+                "SELECT sign_count FROM passkey_credentials").fetchone()[0], 1)
+            audit = get_db().execute("SELECT detail FROM audit_events WHERE action='session.login'"
+                                      " AND detail LIKE '%Passwordless%'").fetchone()
+            self.assertIsNotNone(audit)
+
+    def test_passwordless_disabled_or_unflagged_credentials_are_refused(self):
+        credential = self._credential()
+        with self.app.app_context():
+            get_db().execute("""INSERT INTO passkey_credentials
+                (credential_id,user_id,credential_data,sign_count,label,created_at,passwordless)
+                VALUES (?,1,?,0,'Phone',?,0)""",
+                (credential.credential_id, bytes(credential), datetime.now(UTC).isoformat()))
+            get_db().commit()
+        visitor = self.app.test_client()
+        disabled = visitor.post("/auth/passkey/begin", base_url=self.base_url,
+                                data={"csrf_token": self._token(visitor, "/login")})
+        self.assertEqual(disabled.status_code, 404, disabled.data)
+        self._enable_signin(None)
+        unflagged = visitor.post("/auth/passkey/begin", base_url=self.base_url,
+                                 data={"csrf_token": self._token(visitor, "/login")})
+        self.assertEqual(unflagged.status_code, 404, unflagged.data)
+        with self.app.app_context():
+            get_db().execute("UPDATE passkey_credentials SET passwordless=1 WHERE credential_id=?",
+                             (credential.credential_id,))
+            get_db().execute("UPDATE settings SET value='false' WHERE key='passkey_signin'")
+            get_db().commit()
+        off = visitor.post("/auth/passkey/begin", base_url=self.base_url,
+                           data={"csrf_token": self._token(visitor, "/login")})
+        self.assertEqual(off.status_code, 404, off.data)
+
+    def test_user_can_toggle_passwordless_for_their_own_passkey(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        point = key.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        credential = AttestedCredentialData.from_ctap1(b"\x11" * 32, point)
+        with self.app.app_context():
+            get_db().execute("""INSERT INTO passkey_credentials
+                (credential_id,user_id,credential_data,sign_count,label,created_at,passwordless)
+                VALUES (?,1,?,0,'Phone',?,0)""",
+                (credential.credential_id, bytes(credential), datetime.now(UTC).isoformat()))
+            get_db().commit()
+        self._enable_signin(None)
+        code, counter = self._totp()
+        with patch("mfa.time_counter", return_value=counter):
+            page = self._post(self.client, "/account/security/passkeys/allow-signin",
+                              {"credential_id": credential.credential_id.hex(), "totp_code": code})
+        self.assertIn(b"Passwordless sign-in enabled", page.data)
+        with self.app.app_context():
+            self.assertEqual(get_db().execute(
+                "SELECT passwordless FROM passkey_credentials").fetchone()[0], 1)
 
     def test_passkey_assertion_completes_second_factor_and_consumes_counter(self):
         credential = self._credential()
