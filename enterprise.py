@@ -336,7 +336,7 @@ def _tls_upload() -> bytes | None:
         raise ValueError("Upload an unencrypted PEM private key and a PEM server certificate containing a Subject Alternative Name.") from exc
 
 
-def _install_tls(pem: bytes) -> None:
+def _install_tls(pem: bytes, *, install: bool = True) -> None:
     directory = Path(current_app.config["INSTANCE_PATH"]) / "server-tls"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=".upload-", dir=directory)
@@ -352,7 +352,8 @@ def _install_tls(pem: bytes) -> None:
             ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(str(temporary))
         except ssl.SSLError as exc:
             raise ValueError("The HTTPS certificate chain or private key is not supported by the server's TLS configuration.") from exc
-        os.replace(temporary, directory / "uploaded.pem")
+        if install:
+            os.replace(temporary, directory / "uploaded.pem")
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -603,9 +604,17 @@ def settings():
                 queue_publication(_db())
             audit_event("settings.updated", "settings", "", json.dumps(values, sort_keys=True))
             if tls_pem:
-                _install_tls(tls_pem)
+                # Preflight inside the transaction so a rejected chain rolls the whole
+                # settings change back; install only after the audit trail is durable.
+                _install_tls(tls_pem, install=False)
                 audit_event("settings.https_certificate_updated", "settings")
             _db().commit()
+            if tls_pem:
+                try:
+                    _install_tls(tls_pem)
+                except ValueError as exc:
+                    flash(str(exc), "error")
+                    return redirect(url_for("enterprise.settings"))
             flash("Settings saved. The packaged HTTPS service restarts automatically when its listener or certificate changes; reconnect at the configured address and port.", "success")
             return redirect(url_for("enterprise.settings"))
         except ValueError as exc:
