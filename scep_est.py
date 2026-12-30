@@ -436,11 +436,12 @@ def _credential_hash(protocol, secret):
     return hmac.new(key, secret.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def _authorize(protocol, identifier, secret):
+def _authorize(protocol, identifier, secret, *, allow_used=False):
     if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", identifier or "") or not isinstance(secret, str) or not 32 <= len(secret) <= 128:
         raise ValueError("Enrollment credential is invalid.")
     row = _db().execute("""SELECT * FROM enrollment_credentials
-        WHERE id=? AND protocol=? AND revoked=0 AND used_at IS NULL AND expires>?""",
+        WHERE id=? AND protocol=? AND revoked=0""" +
+        ("" if allow_used else " AND used_at IS NULL") + " AND expires>?",
         (identifier, protocol, _stamp())).fetchone()
     if not row:
         raise ValueError("Enrollment credential is invalid, expired, used or revoked.")
@@ -485,7 +486,7 @@ def _template_and_policy(row, csr):
     return common_name, policy, csr_pem
 
 
-def _issue(row, csr_der):
+def _issue(row, csr_der, renewed_from_id=None):
     from app import encrypt_private_key, get_db
     from pki import issue_end_entity_certificate, serialize_private_key
     from audit_integrity import AuditIntegrityError, verify_chain
@@ -513,16 +514,47 @@ def _issue(row, csr_der):
     db = get_db()
     item = db.execute("""INSERT INTO certificates
         (common_name,authority_id,subject_alt_names,certificate_pem,private_key_pem,
-         serial_number,not_before,not_after,profile,template_id,template_snapshot)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+         serial_number,not_before,not_after,profile,template_id,template_snapshot""" +
+        (",renewed_from_id" if renewed_from_id else "") + """)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?""" + (",?" if renewed_from_id else "") + """)""",
         (common_name, authority["id"], sans, pem, encrypt_private_key(private_key) if private_key else "",
-         serial, start, end, policy["profile"], policy["template_id"], policy["template_snapshot"]))
-    audit_event("certificate.issued", "certificate", item.lastrowid,
-                f"{common_name}; profile={policy['profile']}; source=authenticated {row['protocol']} enrollment")
+         serial, start, end, policy["profile"], policy["template_id"], policy["template_snapshot"])
+        + ((renewed_from_id,) if renewed_from_id else ()))
+    if renewed_from_id:
+        audit_event("certificate.renewed", "certificate", item.lastrowid,
+                     f"{common_name}; profile={policy['profile']}; renewal_of={renewed_from_id}; "
+                     f"source=authenticated {row['protocol']} renewal")
+    else:
+        audit_event("certificate.issued", "certificate", item.lastrowid,
+                    f"{common_name}; profile={policy['profile']}; source=authenticated {row['protocol']} enrollment")
     chain = [certificate]
     if authority["parent_chain_pem"]:
         chain.extend(x509.load_pem_x509_certificates(authority["parent_chain_pem"].encode()))
     return pem, chain
+
+
+def _renewal_basis(row, csr_der):
+    """Proof-of-possession renewal: the CSR key must match an existing certificate.
+
+    Returns the predecessor row and refuses certificates that already have a
+    successor, mirroring the console renewal chain rules.
+    """
+    request_csr = x509.load_der_x509_csr(csr_der)
+    if not request_csr.is_signature_valid:
+        raise ValueError("Renewal CSR signature is invalid.")
+    spki = request_csr.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    db = _db()
+    for candidate in db.execute("""SELECT id,common_name,not_before,not_after FROM certificates
+            WHERE authority_id=? AND revoked_at IS NULL ORDER BY id DESC""", (row["authority_id"],)).fetchall():
+        certificate = x509.load_pem_x509_certificate(db.execute(
+            "SELECT certificate_pem FROM certificates WHERE id=?", (candidate["id"],)).fetchone()[0].encode())
+        if certificate.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) == spki:
+            if db.execute("SELECT 1 FROM certificates WHERE renewed_from_id=?", (candidate["id"],)).fetchone():
+                raise ValueError("This certificate already has a successor. Renew the latest certificate in the chain.")
+            return candidate
+    raise ValueError("No unrevoked certificate with this public key exists for this CA.")
 
 
 def _consume(row):
@@ -557,7 +589,7 @@ def est_cacerts():
     return response
 
 
-def _est_enroll():
+def _est_enroll(renewal=False):
     try:
         _limit("est:" + (request.remote_addr or "unknown"))
     except EnrollmentRateLimitError:
@@ -568,7 +600,10 @@ def _est_enroll():
     if not authorization or authorization.type.lower() != "basic":
         return Response("Enrollment credentials required.", status=401, headers={"WWW-Authenticate": 'Basic realm="EST enrollment"'})
     try:
-        row = _authorize("est", authorization.username, authorization.password)
+        # Renewals may reuse an already-consumed enrollment credential: proof of
+        # possession of the existing certificate key is the real authentication,
+        # the credential only scopes template, domains and validity.
+        row = _authorize("est", authorization.username, authorization.password, allow_used=renewal)
     except ValueError:
         return Response("Enrollment credentials rejected.", status=401, headers={"WWW-Authenticate": 'Basic realm="EST enrollment"'})
     try:
@@ -581,8 +616,10 @@ def _est_enroll():
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM enrollment_replays WHERE protocol='est' AND transaction_id=?", (fingerprint,)).fetchone():
             raise ValueError("This CSR has already been submitted.")
-        pem, chain = _issue(row, body)
-        _consume(row)
+        predecessor = _renewal_basis(row, body) if renewal else None
+        pem, chain = _issue(row, body, renewed_from_id=predecessor["id"] if predecessor else None)
+        if not renewal:
+            _consume(row)
         db.execute("INSERT INTO enrollment_replays VALUES ('est',?,?)", (fingerprint, _stamp()))
         # Replay rows outlive their one-use credentials by design; keep a bounded horizon.
         db.execute("DELETE FROM enrollment_replays WHERE created_at <= ?",
@@ -607,6 +644,14 @@ def _est_enroll():
 @est_protocol.post("/simpleenroll")
 def est_simpleenroll():
     return _est_enroll()
+
+
+@est_protocol.post("/simplerenew")
+def est_simplerenew():
+    """RFC 7030 renewal: policy-wise identical to enrollment, authenticated by
+    proof of possession of an existing certificate's key; the enrollment
+    credential scopes domains, template and validity and is not consumed."""
+    return _est_enroll(renewal=True)
 
 
 def _scep_attributes(signer_info):
@@ -646,12 +691,50 @@ def _scep_failure(transaction, nonce, certificate, key, fail_bit):
     return _cms_sign(b"Certificate request rejected.", key, certificate, content_type="data", extra_attrs=attrs)
 
 
+def _scep_renewal_row(signer, certificate, authority, csr_der):
+    """Build the issuance-policy row for a RenewalReq authenticated by an
+    existing certificate signed by this CA. RFC 8894 renewal keeps the
+    certificate's previous names, template and lifetime."""
+    db = _db()
+    try:
+        signer.verify_directly_issued_by(certificate)
+    except (ValueError, TypeError) as error:
+        raise ValueError("SCEP renewal must be signed with a certificate issued by this CA.") from error
+    row = db.execute("""SELECT id,common_name,subject_alt_names,not_before,not_after,template_id,revoked_at
+        FROM certificates WHERE authority_id=? AND serial_number=?""",
+        (authority["id"], hex(signer.serial_number))).fetchone()
+    if row is None or row["revoked_at"]:
+        raise ValueError("SCEP renewal must use an unrevoked certificate issued by this CA.")
+    if db.execute("SELECT 1 FROM certificates WHERE renewed_from_id=?", (row["id"],)).fetchone():
+        raise ValueError("This certificate already has a successor. Renew the latest certificate in the chain.")
+    request_csr = x509.load_der_x509_csr(csr_der)
+    if not request_csr.is_signature_valid:
+        raise ValueError("Renewal CSR signature is invalid.")
+    csr_spki = request_csr.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    signer_spki = signer.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    if csr_spki != signer_spki:
+        raise ValueError("Renewal CSR must use the current certificate's key.")
+    names = {row["common_name"].lower()}
+    for name in row["subject_alt_names"].split(", "):
+        if name:
+            names.add(name.lower())
+    duration = (datetime.fromisoformat(row["not_after"]) - datetime.fromisoformat(row["not_before"])).days
+    return {
+        "protocol": "scep", "authority_id": authority["id"], "template_id": row["template_id"],
+        "domains": json.dumps(sorted(names)), "validity_days": max(1, duration),
+        "renewed_from_id": row["id"],
+    }
+
+
 def _scep_request(body):
     signed, envelope, signer = _verify_signed_data(body)
     infos = signed["signer_infos"]
     attrs = _scep_attributes(infos[0])
-    if attrs[OID_MESSAGE_TYPE] not in {"19", 19}:
-        raise ValueError("Only SCEP PKCSReq is supported.")
+    message_type = attrs[OID_MESSAGE_TYPE]
+    if message_type not in {"19", 19, "20", 20}:
+        raise ValueError("Only SCEP PKCSReq and RenewalReq are supported.")
     transaction = attrs[OID_TRANSACTION_ID]
     nonce = attrs[OID_SENDER_NONCE]
     if not isinstance(transaction, str) or not 1 <= len(transaction) <= 128:
@@ -686,18 +769,21 @@ def _scep_request(body):
         csr = x509.load_der_x509_csr(inner_content)
         if not csr.is_signature_valid:
             raise ValueError("PKCSReq CSR signature is invalid.")
-        secret = _csr_challenge(inner_content)
+        secret = _csr_challenge(inner_content) if message_type in {"19", 19} else None
     except (ValueError, TypeError) as error:
         # Integrity failures answer with a signed CertRep badMessageCheck (bit 0).
         raise ScepRequestRejected(str(error), _scep_failure(transaction, nonce, certificate, key, 0)) from error
     try:
-        row = _db().execute("""SELECT * FROM enrollment_credentials
-            WHERE protocol='scep' AND secret_hash=? AND revoked=0 AND used_at IS NULL AND expires>? LIMIT 1""",
-            (_credential_hash("scep", secret), _stamp())).fetchone()
-        if not row:
-            raise ValueError("SCEP challengePassword credential is invalid.")
-        if row["authority_id"] != authority["id"]:
-            raise ValueError("Credential is bound to a different issuing CA.")
+        if message_type in {"19", 19}:
+            row = _db().execute("""SELECT * FROM enrollment_credentials
+                WHERE protocol='scep' AND secret_hash=? AND revoked=0 AND used_at IS NULL AND expires>? LIMIT 1""",
+                (_credential_hash("scep", secret), _stamp())).fetchone()
+            if not row:
+                raise ValueError("SCEP challengePassword credential is invalid.")
+            if row["authority_id"] != authority["id"]:
+                raise ValueError("Credential is bound to a different issuing CA.")
+        else:
+            row = _scep_renewal_row(signer, certificate, authority, inner_content)
     except ValueError as error:
         # Policy failures answer with a signed CertRep badRequest (bit 2).
         raise ScepRequestRejected(str(error), _scep_failure(transaction, nonce, certificate, key, 2)) from error
@@ -709,8 +795,12 @@ def _scep_success(row, csr, transaction, nonce, recipient, certificate, key):
     db.execute("BEGIN IMMEDIATE")
     if db.execute("SELECT 1 FROM enrollment_replays WHERE protocol='scep' AND transaction_id=?", (transaction,)).fetchone():
         raise ValueError("SCEP transaction identifier has already been used.")
-    pem, chain = _issue(row, csr)
-    _consume(row)
+    renewal_id = row["renewed_from_id"] if "renewed_from_id" in row.keys() else None
+    pem, chain = _issue(row, csr, renewed_from_id=renewal_id)
+    if not renewal_id:
+        # RenewalReq authenticates with the existing certificate, never with a
+        # one-use enrollment credential.
+        _consume(row)
     db.execute("INSERT INTO enrollment_replays VALUES ('scep',?,?)", (transaction, _stamp()))
     db.execute("DELETE FROM enrollment_replays WHERE created_at <= ?",
                (_stamp(datetime.now(UTC) - timedelta(days=366)),))
@@ -733,7 +823,7 @@ def _scep_success(row, csr, transaction, nonce, recipient, certificate, key):
 def scep_endpoint():
     operation = request.args.get("operation", "")
     if operation == "GetCACaps" and request.method == "GET":
-        return Response(b"AES\nDES3\nSHA-256\nSCEPStandard\nPOSTPKIOperation\n", mimetype="text/plain",
+        return Response(b"AES\nDES3\nSHA-256\nSCEPStandard\nPOSTPKIOperation\nRenewal\n", mimetype="text/plain",
                         headers={"Cache-Control": "no-store"})
     if operation == "GetCACert" and request.method == "GET":
         from app import current_authority, authority_block_reason

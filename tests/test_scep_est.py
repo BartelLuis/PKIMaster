@@ -152,6 +152,97 @@ class ScepEstTests(unittest.TestCase):
                 "SELECT used_at FROM enrollment_credentials WHERE id=?", (identifier,)
             ).fetchone()["used_at"])
 
+    def test_est_simplerenew_renews_proof_of_possession_without_consuming_the_credential(self):
+        issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        issuer_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Issuing CA")])
+        now = datetime.now(UTC)
+        issuer = (
+            x509.CertificateBuilder().subject_name(issuer_name).issuer_name(issuer_name)
+            .public_key(issuer_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=30))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+            .sign(issuer_key, hashes.SHA256())
+        )
+        identifier, secret = "est-credential-renew", "S" * 48
+
+        def csr_for(key, common_name="device.example.com"):
+            return (
+                x509.CertificateSigningRequestBuilder()
+                .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)]))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName(common_name)]), critical=False)
+                .sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+            )
+
+        leaf_key = ec.generate_private_key(ec.SECP256R1())
+        with self.app.app_context():
+            db = get_db()
+            template_id = db.execute("SELECT id FROM certificate_templates WHERE builtin='server'").fetchone()[0]
+            db.execute("""INSERT INTO authorities
+                (id,name,role,common_name,parent_id,certificate_pem,private_key_pem,
+                 serial_number,not_before,not_after,state,csr_pem,parent_chain_pem,
+                 parent_crls_pem,key_backend,key_reference)
+                VALUES (1,'Test Issuing CA','issuing','Test Issuing CA',NULL,?,?,?,?,?,
+                        'active','','','','software','')""",
+                (issuer.public_bytes(serialization.Encoding.PEM).decode(),
+                 encrypt_private_key(issuer_key.private_bytes(
+                     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                     serialization.NoEncryption()).decode()),
+                 format(issuer.serial_number, "x"), issuer.not_valid_before_utc.isoformat(),
+                 issuer.not_valid_after_utc.isoformat()))
+            db.execute("INSERT INTO settings VALUES ('public_base_url','https://pki.example') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            db.execute("""INSERT INTO settings VALUES ('scep_est_config',?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (json.dumps({"enabled": True, "scep": False, "est": True, "validity_days": 30}),))
+            db.execute("""INSERT INTO enrollment_credentials
+                (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (identifier, "Renewable EST device", "est", scep_est._credential_hash("est", secret),
+                 1, str(template_id), json.dumps(["example.com"]), 30,
+                 scep_est._stamp(), "2999-01-01T00:00:00Z"))
+            db.commit()
+        authority = {"id": 1, "role": "issuing", "state": "active", "revoked_at": None,
+                     "certificate_pem": issuer.public_bytes(serialization.Encoding.PEM).decode(),
+                     "parent_chain_pem": ""}
+        authorization = "Basic " + base64.b64encode(f"{identifier}:{secret}".encode()).decode()
+        with patch("scep_est._issuer", return_value=(authority, issuer, issuer_key)):
+            enroll = self.client.post(
+                "/.well-known/est/simpleenroll", base_url="https://pki.example",
+                data=csr_for(leaf_key, "enroll.example.com"), content_type="application/pkcs10",
+                headers={"Authorization": authorization},
+            )
+            self.assertEqual(enroll.status_code, 200, enroll.data)
+            first_renewal = self.client.post(
+                "/.well-known/est/simplerenew", base_url="https://pki.example",
+                data=csr_for(leaf_key, "renew.example.com"), content_type="application/pkcs10",
+                headers={"Authorization": authorization},
+            )
+            self.assertEqual(first_renewal.status_code, 200, first_renewal.data)
+            second_renewal = self.client.post(
+                "/.well-known/est/simplerenew", base_url="https://pki.example",
+                data=csr_for(leaf_key, "renew2.example.com"), content_type="application/pkcs10",
+                headers={"Authorization": authorization},
+            )
+            self.assertEqual(second_renewal.status_code, 200, second_renewal.data)
+            foreign = self.client.post(
+                "/.well-known/est/simplerenew", base_url="https://pki.example",
+                data=csr_for(ec.generate_private_key(ec.SECP256R1()), "renew.example.com"),
+                content_type="application/pkcs10", headers={"Authorization": authorization},
+            )
+            self.assertEqual(foreign.status_code, 400, foreign.data)
+        with self.app.app_context():
+            db = get_db()
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM certificates").fetchone()[0], 3)
+            first = db.execute("SELECT id FROM certificates WHERE common_name='enroll.example.com'").fetchone()["id"]
+            second = db.execute("SELECT id,renewed_from_id FROM certificates WHERE common_name='renew.example.com'").fetchone()
+            third = db.execute("SELECT id,renewed_from_id FROM certificates WHERE common_name='renew2.example.com'").fetchone()
+            self.assertEqual(second["renewed_from_id"], first)
+            self.assertEqual(third["renewed_from_id"], second["id"])
+            # The initial enrollment consumed the one-use credential; the renewals
+            # succeeded by re-using it (proof of possession) without extra marking.
+            self.assertIsNotNone(db.execute("SELECT used_at FROM enrollment_credentials WHERE id=?",
+                                            (identifier,)).fetchone()["used_at"])
+
     def test_scep_pkcsreq_checks_cms_and_credential_then_returns_encrypted_certrep(self):
         issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         issuer_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test SCEP CA")])
@@ -465,6 +556,132 @@ class ScepEstTests(unittest.TestCase):
         _, content, signer = scep_est._verify_signed_data(encoded)
         self.assertEqual(content, payload)
         self.assertEqual(signer.serial_number, certificate.serial_number)
+
+    def test_scep_renewalreq_renews_after_proof_of_possession_and_refuses_foreign_certificates(self):
+        issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        issuer_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test SCEP CA")])
+        now = datetime.now(UTC)
+        issuer = (
+            x509.CertificateBuilder().subject_name(issuer_name).issuer_name(issuer_name)
+            .public_key(issuer_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=30))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+            .sign(issuer_key, hashes.SHA256())
+        )
+        client_signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        client_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "SCEP client")])
+        client_certificate = (
+            x509.CertificateBuilder().subject_name(client_name).issuer_name(client_name)
+            .public_key(client_signing_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(True, False, True, False, False, False, False, None, None), critical=True)
+            .sign(client_signing_key, hashes.SHA256())
+        )
+        csr_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+        csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "scep.example.com")]))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("scep.example.com")]), critical=False)
+            .sign(csr_key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+        )
+        secret = "9" * 48
+        with self.app.app_context():
+            db = get_db()
+            template_id = db.execute("SELECT id FROM certificate_templates WHERE builtin='server'").fetchone()[0]
+            db.execute("""INSERT INTO authorities
+                (id,name,role,common_name,parent_id,certificate_pem,private_key_pem,
+                 serial_number,not_before,not_after,state,csr_pem,parent_chain_pem,
+                 parent_crls_pem,key_backend,key_reference)
+                VALUES (1,'Test SCEP CA','issuing','Test SCEP CA',NULL,?,?,?,?,?,
+                        'active','','','','software','')""",
+                (issuer.public_bytes(serialization.Encoding.PEM).decode(),
+                 encrypt_private_key(issuer_key.private_bytes(
+                     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                     serialization.NoEncryption()).decode()),
+                 format(issuer.serial_number, "x"), issuer.not_valid_before_utc.isoformat(),
+                 issuer.not_valid_after_utc.isoformat()))
+            db.execute("INSERT INTO settings VALUES ('public_base_url','https://pki.example') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            db.execute("""INSERT INTO settings VALUES ('scep_est_config',?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (json.dumps({"enabled": True, "scep": True, "est": False, "validity_days": 30}),))
+            db.execute("""INSERT INTO enrollment_credentials
+                (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                ("scep-credential-renew", "SCEP device", "scep", scep_est._credential_hash("scep", secret),
+                 1, str(template_id), json.dumps(["scep.example.com"]), 30,
+                 scep_est._stamp(), "2999-01-01T00:00:00Z"))
+            db.commit()
+        authority = {"id": 1, "role": "issuing", "state": "active", "revoked_at": None,
+                     "certificate_pem": issuer.public_bytes(serialization.Encoding.PEM).decode(),
+                     "parent_chain_pem": ""}
+
+        def pkcsreq(message_type, signer_key, signer_certificate, payload_csr, transaction):
+            envelope = scep_est._cms_encrypt(payload_csr, issuer)
+            attributes = [
+                cms.CMSAttribute({"type": cms.CMSAttributeType(scep_est.OID_MESSAGE_TYPE),
+                                  "values": [core.PrintableString(str(message_type))]}),
+                cms.CMSAttribute({"type": cms.CMSAttributeType(scep_est.OID_TRANSACTION_ID),
+                                  "values": [core.PrintableString(transaction)]}),
+                cms.CMSAttribute({"type": cms.CMSAttributeType(scep_est.OID_SENDER_NONCE),
+                                  "values": [core.OctetString(b"T" * 16)]}),
+            ]
+            return scep_est._cms_sign(envelope, signer_key, signer_certificate,
+                                      content_type="enveloped_data", extra_attrs=attributes)
+
+        challenge_csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "scep.example.com")]))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("scep.example.com")]), critical=False)
+            .add_attribute(x509.ObjectIdentifier(scep_est.OID_CHALLENGE_PASSWORD), secret.encode())
+            .sign(csr_key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+        )
+        with patch("scep_est._issuer", return_value=(authority, issuer, issuer_key)):
+            enrolled = self.client.post(
+                "/scep?operation=PKIOperation", base_url="https://pki.example",
+                data=pkcsreq(19, client_signing_key, client_certificate, challenge_csr, "enroll-transaction-1"),
+                content_type="application/x-pki-message",
+            )
+            self.assertEqual(enrolled.status_code, 200, enrolled.data)
+            signed = cms.ContentInfo.load(enrolled.data, strict=True)["content"]
+            clear = scep_est._decrypt_enveloped(
+                signed["encap_content_info"]["content"].untag().dump(), client_signing_key)
+            leaf = next(certificate for certificate in scep_est._cms_certificates(
+                cms.ContentInfo.load(clear, strict=True)["content"])
+                if certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "scep.example.com")
+            renewal = self.client.post(
+                "/scep?operation=PKIOperation", base_url="https://pki.example",
+                data=pkcsreq(20, csr_key, leaf, csr, "renew-transaction-1"),
+                content_type="application/x-pki-message",
+            )
+            self.assertEqual(renewal.status_code, 200, renewal.data)
+            renewal_reply = cms.ContentInfo.load(renewal.data, strict=True)["content"]
+            self.assertEqual(scep_est._cms_attribute(renewal_reply["signer_infos"][0], scep_est.OID_PKI_STATUS), "0")
+            renewed_clear = scep_est._decrypt_enveloped(
+                renewal_reply["encap_content_info"]["content"].untag().dump(), csr_key)
+            common_names = {certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+                            for certificate in scep_est._cms_certificates(
+                                cms.ContentInfo.load(renewed_clear, strict=True)["content"])}
+            self.assertIn("scep.example.com", common_names)
+            self.assertIn("Test SCEP CA", common_names)
+            foreign = self.client.post(
+                "/scep?operation=PKIOperation", base_url="https://pki.example",
+                data=pkcsreq(20, client_signing_key, client_certificate, csr, "renew-transaction-2"),
+                content_type="application/x-pki-message",
+            )
+            self.assertEqual(foreign.status_code, 200, foreign.data)
+            refused = cms.ContentInfo.load(foreign.data, strict=True)["content"]
+            self.assertEqual(scep_est._cms_attribute(refused["signer_infos"][0], scep_est.OID_PKI_STATUS), "2")
+        with self.app.app_context():
+            db = get_db()
+            rows = db.execute("SELECT id,renewed_from_id FROM certificates ORDER BY id").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[1]["renewed_from_id"], rows[0]["id"])
+            # The PKCSReq enrollment consumed the one-use credential; the RenewalReq
+            # path never touches credentials at all.
+            self.assertIsNotNone(db.execute(
+                "SELECT used_at FROM enrollment_credentials WHERE id='scep-credential-renew'").fetchone()["used_at"])
 
     def test_credential_secret_is_only_stored_as_hash_and_revocation_blocks_it(self):
         secret = "K" * 48
