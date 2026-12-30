@@ -13,6 +13,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.x509.oid import NameOID
+from werkzeug.security import generate_password_hash
 
 import scep_est
 from app import create_app, encrypt_private_key, get_db
@@ -113,7 +114,7 @@ class ScepEstTests(unittest.TestCase):
             db.execute("""INSERT INTO enrollment_credentials
                 (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
                 VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (identifier, "Test EST device", "est", hashlib.sha256(secret.encode()).hexdigest(),
+                (identifier, "Test EST device", "est", scep_est._credential_hash("est", secret),
                  1, str(template_id), json.dumps(["example.com"]), 30,
                  scep_est._stamp(), "2999-01-01T00:00:00Z"))
             db.commit()
@@ -202,7 +203,7 @@ class ScepEstTests(unittest.TestCase):
             db.execute("""INSERT INTO enrollment_credentials
                 (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
                 VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                ("scep-credential-123", "SCEP device", "scep", hashlib.sha256(secret.encode()).hexdigest(),
+                ("scep-credential-123", "SCEP device", "scep", scep_est._credential_hash("scep", secret),
                  1, str(template_id), json.dumps(["scep.example.com"]), 30,
                  scep_est._stamp(), "2999-01-01T00:00:00Z"))
             db.commit()
@@ -294,7 +295,7 @@ class ScepEstTests(unittest.TestCase):
             db.execute("""INSERT INTO enrollment_credentials
                 (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
                 VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                ("credential-test-123", "Test device", "est", hashlib.sha256(secret.encode()).hexdigest(),
+                ("credential-test-123", "Test device", "est", generate_password_hash(secret),
                  1, "1", json.dumps(["device.example.com"]), 30,
                  scep_est._stamp(), "2999-01-01T00:00:00Z"))
             db.commit()
@@ -303,10 +304,28 @@ class ScepEstTests(unittest.TestCase):
             self.assertNotEqual(row["secret_hash"], secret)
             self.assertIsNone(db.execute("SELECT used_at FROM enrollment_credentials WHERE id=?",
                                          (row["id"],)).fetchone()["used_at"])
-            db.execute("UPDATE enrollment_credentials SET revoked=1 WHERE id=?", (row["id"],))
+            # Credential rows created by releases that stored plain SHA-256 are rejected.
+            db.execute("UPDATE enrollment_credentials SET secret_hash=? WHERE id=?",
+                       (hashlib.sha256(secret.encode()).hexdigest(), row["id"]))
             db.commit()
             with self.assertRaises(ValueError):
                 scep_est._authorize("est", "credential-test-123", secret)
+            db.execute("UPDATE enrollment_credentials SET secret_hash=?, revoked=1 WHERE id=?",
+                       (generate_password_hash(secret), row["id"]))
+            db.commit()
+            with self.assertRaises(ValueError):
+                scep_est._authorize("est", "credential-test-123", secret)
+
+    def test_credential_hashes_use_strong_formats_per_protocol(self):
+        secret = "N" * 48
+        with self.app.app_context():
+            est_hash = scep_est._credential_hash("est", secret)
+            self.assertIn(":", est_hash)
+            self.assertNotIn(secret, est_hash)
+            scep_hash = scep_est._credential_hash("scep", secret)
+            self.assertEqual(scep_hash, scep_est._credential_hash("scep", secret))
+            self.assertNotEqual(scep_hash, hashlib.sha256(secret.encode()).hexdigest())
+            self.assertNotIn(secret, scep_hash)
 
     def test_domain_scope_does_not_allow_implicit_wildcards_or_apex(self):
         with self.assertRaises(ValueError):

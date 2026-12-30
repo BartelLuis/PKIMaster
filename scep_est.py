@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.x509.oid import NameOID
 from flask import Blueprint, Response, current_app, flash, redirect, render_template, request, url_for
 from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from enterprise import audit_event, get_setting, require_roles
 
@@ -407,13 +408,37 @@ def _issuer(authority_id):
     return authority, certificate, key
 
 
+def _credential_hash(protocol, secret):
+    """Hash a freshly created enrollment credential secret.
+
+    EST credentials are verified by identifier, so they are stored with a
+    salted slow password hash. SCEP clients present only the challengePassword
+    and must be found by digest, so that digest is an HMAC keyed with the
+    server secret: deterministic for the lookup, useless without the key.
+    Credentials issued by releases that stored plain SHA-256 digests are
+    rejected by both paths; re-issue them after upgrading.
+    """
+    if protocol == "est":
+        return generate_password_hash(secret)
+    key = current_app.config["KEY_ENCRYPTION_SECRET"]
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    return hmac.new(key, secret.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def _authorize(protocol, identifier, secret):
     if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", identifier or "") or not isinstance(secret, str) or not 32 <= len(secret) <= 128:
         raise ValueError("Enrollment credential is invalid.")
     row = _db().execute("""SELECT * FROM enrollment_credentials
         WHERE id=? AND protocol=? AND revoked=0 AND used_at IS NULL AND expires>?""",
         (identifier, protocol, _stamp())).fetchone()
-    if not row or not hmac.compare_digest(row["secret_hash"], hashlib.sha256(secret.encode("utf-8")).hexdigest()):
+    if not row:
+        raise ValueError("Enrollment credential is invalid, expired, used or revoked.")
+    try:
+        valid_secret = check_password_hash(row["secret_hash"], secret)
+    except ValueError:
+        valid_secret = False
+    if not valid_secret:
         raise ValueError("Enrollment credential is invalid, expired, used or revoked.")
     return row
 
@@ -632,10 +657,9 @@ def _scep_request(body):
     if not csr.is_signature_valid:
         raise ValueError("PKCSReq CSR signature is invalid.")
     secret = _csr_challenge(inner_content)
-    secret_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()
     row = _db().execute("""SELECT * FROM enrollment_credentials
         WHERE protocol='scep' AND secret_hash=? AND revoked=0 AND used_at IS NULL AND expires>? LIMIT 1""",
-        (secret_hash, _stamp())).fetchone()
+        (_credential_hash("scep", secret), _stamp())).fetchone()
     if not row:
         raise ValueError("SCEP challengePassword credential is invalid.")
     if row["authority_id"] != authority["id"]:
@@ -779,7 +803,7 @@ def settings():
                 db.execute("""INSERT INTO enrollment_credentials
                     (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
                     VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (credential["id"], label, protocol, hashlib.sha256(credential["secret"].encode()).hexdigest(),
+                    (credential["id"], label, protocol, _credential_hash(protocol, credential["secret"]),
                      authority["id"], template_id, json.dumps(domains), validity, _stamp(),
                      _stamp(datetime.now(UTC) + timedelta(days=365))))
                 audit_event("scep_est.credential.created", "enrollment_credential", credential["id"],
