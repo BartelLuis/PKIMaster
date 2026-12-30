@@ -28,6 +28,12 @@ from enterprise import audit_event, get_setting, require_roles
 
 passkeys = Blueprint("passkeys", __name__)
 CEREMONY_SECONDS = 180
+# Fixed public messages by re-authentication status; details go to the log only.
+_REAUTH_MESSAGES = {
+    401: "Enter a valid, unused authentication code and try again.",
+    429: "Too many authentication-code attempts. Try again in 15 minutes.",
+    503: "Re-authentication is unavailable. Contact your installation administrator.",
+}
 MAX_CREDENTIALS_PER_USER = 20
 
 
@@ -180,7 +186,8 @@ def register_complete():
         return jsonify(message="Passkey added.")
     except MfaReauthenticationError as error:
         db.rollback()
-        return jsonify(error=str(error)), error.status_code
+        current_app.logger.info("Passkey registration re-authentication failed: %s", error)
+        return jsonify(error=_REAUTH_MESSAGES.get(error.status_code, _REAUTH_MESSAGES[401])), error.status_code
     except sqlite3.IntegrityError:
         db.rollback()
         return jsonify(error="This passkey is already registered."), 400
@@ -212,7 +219,8 @@ def remove():
         return redirect(url_for("passkeys.manage"))
     except MfaReauthenticationError as error:
         db.rollback()
-        flash(str(error), "error")
+        current_app.logger.info("Passkey removal re-authentication failed: %s", error)
+        flash(_REAUTH_MESSAGES.get(error.status_code, _REAUTH_MESSAGES[401]), "error")
         return redirect(url_for("passkeys.manage")), error.status_code
     except (ValueError, sqlite3.Error) as error:
         db.rollback()
