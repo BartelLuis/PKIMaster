@@ -50,6 +50,7 @@
       <nav class="main-navigation" aria-label="Main navigation">
         <span class="nav-section-label">Certificates</span>
         {{ nav_item('index', 'Certificate inventory', 'certificate') }}
+        {{ nav_item('inventory.renewals', 'Renewal queue', 'lock') }}
         {% if can_manage('admin') and has_endpoint is defined and has_endpoint('certificate_profiles.manage') %}{{ nav_item('certificate_profiles.manage', 'Certificate templates', 'grid', 'certificate_profiles.') }}{% endif %}
         {% if can_manage('admin') and has_endpoint is defined and has_endpoint('acme_admin.settings') %}{{ nav_item('acme_admin.settings', 'ACME enrollment', 'automation', 'acme_admin.') }}{% endif %}
         {% if can_manage('admin') and has_endpoint is defined and has_endpoint('scep_est_admin.settings') %}{{ nav_item('scep_est_admin.settings', 'SCEP / EST enrollment', 'automation', 'scep_est_admin.') }}{% endif %}

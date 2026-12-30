@@ -9,7 +9,7 @@ import ipaddress
 import json
 import sqlite3
 
-from flask import Blueprint, Response, abort, flash, redirect, request, url_for
+from flask import Blueprint, Response, abort, flash, redirect, render_template, request, url_for
 
 from enterprise import audit_event, can_manage, require_roles
 from pki import _dns_name
@@ -104,6 +104,40 @@ def _host(value):
     if not _allowed_address(str(address)):
         raise ValueError("Loopback, link-local, metadata and reserved monitoring destinations are not permitted.")
     return str(address)
+
+
+@inventory.get("/renewals")
+def renewals():
+    from app import get_db, utc_now
+    horizons = (7, 30, 90, 365)
+    selection = request.args.get("days", "90")
+    horizon = next((value for value in horizons if str(value) == selection), 90)
+    now = utc_now()
+    no_successor = "NOT EXISTS (SELECT 1 FROM certificates s WHERE s.renewed_from_id = c.id)"
+    db = get_db()
+    db.execute("BEGIN")
+    counts = {}
+    for days in horizons:
+        counts[days] = db.execute(
+            f"""SELECT COUNT(*) FROM certificates c WHERE c.revoked_at IS NULL AND c.not_after > ?
+                AND c.not_after <= ? AND {no_successor}""",
+            (now.isoformat(), (now + timedelta(days=days)).isoformat())).fetchone()[0]
+    expired = db.execute(
+        f"SELECT COUNT(*) FROM certificates c WHERE c.revoked_at IS NULL AND c.not_after <= ? AND {no_successor}",
+        (now.isoformat(),)).fetchone()[0]
+    rows = db.execute(
+        f"""SELECT c.id, c.common_name, c.subject_alt_names, c.not_after, c.owner, c.service_name,
+               c.environment, c.tags, c.authority_id, a.name AS authority_name, t.name AS template_name
+            FROM certificates c JOIN authorities a ON a.id = c.authority_id
+            LEFT JOIN certificate_templates t ON t.id = c.template_id
+            WHERE c.revoked_at IS NULL AND c.not_after <= ? AND {no_successor}
+            ORDER BY c.not_after ASC LIMIT 500""",
+        ((now + timedelta(days=horizon)).isoformat(),)).fetchall()
+    queue = [{"certificate": row, "days_left": (datetime.fromisoformat(row["not_after"]) - now).days}
+             for row in rows]
+    return render_template("renewals.html", title="Renewal queue", queue=queue, counts=counts,
+                           horizons=horizons, horizon=horizon, expired=expired,
+                           now=now.isoformat())
 
 
 @inventory.post("/certificates/<int:certificate_id>/metadata")
