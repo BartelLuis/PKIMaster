@@ -597,7 +597,7 @@ def authorization(authorization_id):
         audit_event("acme.authorization.deactivated", "acme_authorization", authorization_id, "account=" + account_record["id"])
         _db().commit()
         record = _db().execute("SELECT * FROM acme_authorizations WHERE id=?", (authorization_id,)).fetchone()
-    status = "expired" if order_record["expires"] <= _stamp() and record["status"] in {"pending", "valid"} else record["status"]
+    status = "invalid" if order_record["expires"] <= _stamp() and record["status"] in {"pending", "valid"} else record["status"]
     result = {"identifier": {"type": "dns", "value": record["identifier"]}, "status": status, "expires": order_record["expires"],
               "challenges": [_challenge_json(row) for row in _db().execute("SELECT * FROM acme_challenges WHERE authorization_id=? ORDER BY rowid", (authorization_id,))]}
     if record["wildcard"]:
@@ -683,6 +683,20 @@ def challenge(challenge_id):
     config = configuration()
     if not config["http01" if record["type"] == "http-01" else "dns01"]:
         raise AcmeError("unauthorized", "This challenge type has been disabled by the administrator.", 403)
+    if record["status"] == "processing":
+        # A validator that died mid-check leaves the challenge stuck; recycle it.
+        started = None
+        try:
+            started = datetime.fromisoformat(record["started"]) if record["started"] else None
+        except ValueError:
+            started = None
+        if started is None or datetime.now(UTC) - started > timedelta(minutes=5):
+            db.execute("BEGIN IMMEDIATE")
+            recycled = db.execute("UPDATE acme_challenges SET status='pending',started=NULL WHERE id=? AND status='processing'",
+                                  (challenge_id,)).rowcount
+            db.commit()
+            if recycled:
+                record = db.execute("SELECT * FROM acme_challenges WHERE id=?", (challenge_id,)).fetchone()
     if record["status"] != "pending" or auth["status"] != "pending" or order_record["status"] != "pending":
         return jsonify(_challenge_json(record))
     if not _VALIDATORS.acquire(blocking=False):
