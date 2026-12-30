@@ -22,6 +22,9 @@ automation_worker.py usr/lib/pkimaster
 parent_crls.py usr/lib/pkimaster
 acme_service.py usr/lib/pkimaster
 scep_est.py usr/lib/pkimaster
+ocsp_service.py usr/lib/pkimaster
+directory_publication.py usr/lib/pkimaster
+transparency.py usr/lib/pkimaster
 approvals.py usr/lib/pkimaster
 passkeys.py usr/lib/pkimaster
 pki.py usr/lib/pkimaster
