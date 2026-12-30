@@ -233,8 +233,13 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.before_request
     def protect_audit_integrity():
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.blueprint not in {
-                "acme_protocol", "scep_protocol", "est_protocol"}:
+        # Pre-sign-in endpoints throttle independently, never gate destructive
+        # actions, and would otherwise let anonymous traffic force a full O(n)
+        # chain walk per request on every POST. Every authenticated operation
+        # still verifies the complete chain before it may mutate anything.
+        if (request.method not in {"GET", "HEAD", "OPTIONS"}
+                and request.blueprint not in {"acme_protocol", "scep_protocol", "est_protocol"}
+                and request.endpoint not in {"enterprise.login", "mfa.challenge", "mfa.recover", "identity.oidc_callback"}):
             try:
                 verify_chain(get_db(), app.config["KEY_ENCRYPTION_SECRET"])
             except AuditIntegrityError:
