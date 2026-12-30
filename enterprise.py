@@ -437,9 +437,10 @@ def init_enterprise(app) -> None:
         endpoint = request.endpoint
         if endpoint is None:
             return None
-        # Enrollment protocols authenticate requests independently; their admin
-        # configuration continues to require the normal browser session and MFA.
-        if request.blueprint in {"acme_protocol", "scep_protocol", "est_protocol"}:
+        # Enrollment and revocation-checking protocols authenticate requests
+        # independently; their admin configuration continues to require the
+        # normal browser session and MFA.
+        if request.blueprint in {"acme_protocol", "scep_protocol", "est_protocol", "ocsp"}:
             return None
         if endpoint in {"healthz", "static", "download_crl", "publication.aia"} and request.method in {"GET", "HEAD", "OPTIONS"}:
             return None

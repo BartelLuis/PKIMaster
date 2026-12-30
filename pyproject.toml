@@ -31,7 +31,7 @@ pkcs11 = ["PyKCS11>=1.5.17,<2"]
 pkimaster-dev = "app:main"
 
 [tool.setuptools]
-py-modules = ["app", "approvals", "enterprise", "identity", "mfa", "passkeys", "pki", "key_backends", "key_storage", "audit_integrity", "security", "publication", "publication_transports", "publication_worker", "backup", "renewal", "monitoring", "monitoring_transports", "monitoring_worker", "certificate_profiles", "inventory", "tls_monitoring", "automation", "automation_worker", "parent_crls", "acme_service", "scep_est", "pkimaster_server", "wsgi"]
+py-modules = ["app", "approvals", "enterprise", "identity", "mfa", "passkeys", "pki", "key_backends", "key_storage", "audit_integrity", "security", "publication", "publication_transports", "publication_worker", "backup", "renewal", "monitoring", "monitoring_transports", "monitoring_worker", "certificate_profiles", "inventory", "tls_monitoring", "automation", "automation_worker", "parent_crls", "acme_service", "scep_est", "ocsp_service", "pkimaster_server", "wsgi"]
 
 [tool.setuptools.data-files]
 "share/pkimaster/templates" = ["templates/*.html"]

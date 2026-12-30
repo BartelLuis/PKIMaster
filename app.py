@@ -228,6 +228,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     init_acme(app)
     from scep_est import init_scep_est
     init_scep_est(app)
+    from ocsp_service import init_ocsp
+    init_ocsp(app)
     from passkeys import init_passkeys
     init_passkeys(app)
 
@@ -238,7 +240,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         # chain walk per request on every POST. Every authenticated operation
         # still verifies the complete chain before it may mutate anything.
         if (request.method not in {"GET", "HEAD", "OPTIONS"}
-                and request.blueprint not in {"acme_protocol", "scep_protocol", "est_protocol"}
+                and request.blueprint not in {"acme_protocol", "scep_protocol", "est_protocol", "ocsp"}
                 and request.endpoint not in {"enterprise.login", "mfa.challenge", "mfa.recover", "identity.oidc_callback"}):
             try:
                 verify_chain(get_db(), app.config["KEY_ENCRYPTION_SECRET"])
