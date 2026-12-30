@@ -20,3 +20,6 @@ debian/debhelper-build-stamp
 coverage.xml
 htmlcov/
 .ruff_cache/
+.env
+.env.*
+
