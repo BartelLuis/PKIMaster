@@ -230,6 +230,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     init_scep_est(app)
     from ocsp_service import init_ocsp
     init_ocsp(app)
+    from directory_publication import init_directory_publication
+    init_directory_publication(app)
     from passkeys import init_passkeys
     init_passkeys(app)
 

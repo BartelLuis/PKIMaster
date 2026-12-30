@@ -59,6 +59,7 @@
         {% if can_manage('admin') %}
         {% if has_endpoint is defined and has_endpoint('automation.settings') %}{{ nav_item('automation.settings', 'Automation', 'automation', 'automation.') }}{% endif %}
         {% if has_endpoint is defined and has_endpoint('publication.settings') %}{{ nav_item('publication.settings', 'CRL & AIA publication', 'audit', 'publication.') }}{% endif %}
+        {% if has_endpoint is defined and has_endpoint('directory_publication.settings') %}{{ nav_item('directory_publication.settings', 'Directory publication', 'users', 'directory_publication.') }}{% endif %}
         {% if has_endpoint is defined and has_endpoint('backup.settings') %}{{ nav_item('backup.settings', 'Backup & restore', 'archive', 'backup.') }}{% endif %}
         {% endif %}
         {{ nav_item('enterprise.audit', 'Audit log', 'audit') }}

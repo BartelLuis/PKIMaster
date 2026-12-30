@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-heading">
+  <div><span class="eyebrow">Operations</span><h1>Directory publication</h1><p>Publish issued certificates into an LDAP or Active Directory account attribute for domain clients to consume.</p></div>
+  <span class="pill">{{ 'Enabled' if config['enabled'] else 'Disabled' }}</span>
+</div>
+<section class="card">
+  <div class="section-heading"><div><h2>Directory connection</h2><p>Certificate verifies the directory over StartTLS or LDAPS with the pinned CA. The bind account needs write access to the certificate attribute.</p></div></div>
+  <form method="post" action="{{ url_for('directory_publication.settings') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="action" value="save">
+    <label class="checkbox"><input type="checkbox" name="enabled" {% if config['enabled'] %}checked{% endif %}> Enable directory publication</label>
+    <div class="grid">
+      <label>Directory URL<input name="ldap_url" value="{{ config['ldap_url'] }}" placeholder="ldap://dc01.corp.example" maxlength="255"></label>
+      <label>User attribute (CN lookup)<input name="user_attribute" value="{{ config['user_attribute'] }}" placeholder="sAMAccountName or uid" maxlength="64"></label>
+      <label>Base DN<input name="base_dn" value="{{ config['base_dn'] }}" placeholder="DC=corp,DC=example" maxlength="4096"></label>
+      <label>Bind DN<input name="bind_dn" value="{{ config['bind_dn'] }}" placeholder="CN=pkimaster-service,OU=Services,DC=corp,DC=example" maxlength="4096"></label>
+      <label>Bind password{% if config['bind_password'] %}<input type="password" name="bind_password" placeholder="unchanged" autocomplete="new-password">{% else %}<input type="password" name="bind_password" autocomplete="new-password">{% endif %}</label>
+      <label>Certificate attribute<input name="attribute_name" value="{{ config['attribute_name'] }}" placeholder="userCertificate" maxlength="64"></label>
+    </div>
+    <label>Directory CA certificate (PEM, optional pinning)<textarea name="ldap_ca_pem" rows="3" placeholder="-----BEGIN CERTIFICATE-----">{{ config['ldap_ca_pem'] }}</textarea></label>
+    <p class="muted">The stored password is Fernet-encrypted and redacted; leave the field empty to keep the current one.</p>
+    <div class="actions"><button type="submit">Save settings</button></div>
+  </form>
+</section>
+<section class="card">
+  <div class="section-heading"><div><h2>Publish pending certificates</h2><p>Publishes unexpired, unrevoked certificates whose common name matches exactly one directory account. Failures stay pending and retry on the next run.</p></div></div>
+  <form method="post" action="{{ url_for('directory_publication.settings') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="actions">
+      <button class="button-secondary" type="submit" name="action" value="test">Test connection</button>
+      <button type="submit" name="action" value="publish">Publish pending certificates</button>
+    </div>
+  </form>
+  {% if result %}<p class="notice notice-success" role="status">Published {{ result['published'] }}, failed {{ result['failed'] }}, {{ result['remaining'] }} pending.</p>{% endif %}
+</section>
+<section class="card">
+  <div class="section-heading"><div><h2>Recent publications</h2><p>The most recent 50 publication attempts.</p></div></div>
+  {% if recent %}
+  <div class="table-scroll"><table>
+    <thead><tr><th>Common name</th><th>Directory account</th><th>Status</th><th>When</th><th>Error</th></tr></thead>
+    <tbody>{% for row in recent %}<tr>
+      <td class="mono">{{ row['common_name'] }}</td>
+      <td class="mono">{{ row['account_dn'] }}</td>
+      <td>{% if row['status'] == 'published' %}<span class="pill status-active">Published</span>{% else %}<span class="pill status-warning">Failed</span>{% endif %}</td>
+      <td><small>{{ row['published_at'][:19] }}</small></td>
+      <td><small>{{ row['error'] }}</small></td>
+    </tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<div class="empty-state">{{ icon('users') }}<h3>Nothing published yet.</h3><p>Publication attempts appear here.</p></div>{% endif %}
+</section>
+{% endblock %}

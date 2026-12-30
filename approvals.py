@@ -32,6 +32,7 @@ APPROVABLE_ENDPOINTS = {
     "automation.run_now": "Run configured automation jobs",
     "acme_admin.settings": "Change ACME enrollment settings",
     "scep_est_admin.settings": "Change SCEP / EST enrollment settings",
+    "directory_publication.settings": "Change directory publication",
     "backup.export": "Export a complete CA backup",
 }
 SENSITIVE_FIELDS = {

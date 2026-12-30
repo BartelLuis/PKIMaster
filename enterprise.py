@@ -486,7 +486,7 @@ def init_enterprise(app) -> None:
                            "identity.settings", "key_storage.settings", "security.policy", "publication.settings", "publication.publish_now",
                            "backup.settings", "backup.export", "monitoring.settings", "monitoring.check_now", "approvals.pending", "approvals.reject",
                            "certificate_profiles.manage", "automation.settings", "automation.run_now", "acme_admin.settings",
-                           "scep_est_admin.settings"}
+                           "scep_est_admin.settings", "directory_publication.settings"}
         operator_endpoints = {"create_certificate", "revoke_certificate", "renewal.renew", "inventory.update_metadata"}
         if endpoint in admin_endpoints and not can_manage("admin"):
             abort(403)
