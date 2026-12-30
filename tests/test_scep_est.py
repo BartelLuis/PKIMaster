@@ -304,6 +304,9 @@ class ScepEstTests(unittest.TestCase):
             self.assertNotEqual(row["secret_hash"], secret)
             self.assertIsNone(db.execute("SELECT used_at FROM enrollment_credentials WHERE id=?",
                                          (row["id"],)).fetchone()["used_at"])
+            # The legacy plain SHA-256 row is transparently upgraded to the slow format.
+            self.assertIn(":", db.execute("SELECT secret_hash FROM enrollment_credentials WHERE id=?",
+                                          (row["id"],)).fetchone()["secret_hash"])
             db.execute("UPDATE enrollment_credentials SET secret_hash=? WHERE id=?",
                        (generate_password_hash(secret), row["id"]))
             db.commit()
@@ -312,6 +315,17 @@ class ScepEstTests(unittest.TestCase):
             db.commit()
             with self.assertRaises(ValueError):
                 scep_est._authorize("est", "credential-test-123", secret)
+
+    def test_credential_hashes_use_strong_formats_per_protocol(self):
+        secret = "N" * 48
+        with self.app.app_context():
+            est_hash = scep_est._credential_hash("est", secret)
+            self.assertIn(":", est_hash)
+            self.assertNotIn(secret, est_hash)
+            scep_hash = scep_est._credential_hash("scep", secret)
+            self.assertEqual(scep_hash, scep_est._credential_hash("scep", secret))
+            self.assertNotEqual(scep_hash, hashlib.sha256(secret.encode()).hexdigest())
+            self.assertNotIn(secret, scep_hash)
 
     def test_domain_scope_does_not_allow_implicit_wildcards_or_apex(self):
         with self.assertRaises(ValueError):
