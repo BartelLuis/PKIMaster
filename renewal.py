@@ -141,6 +141,10 @@ def renew(certificate_id):
                  serial, start, end, values["profile"], certificate_id,policy["template_id"],policy["template_snapshot"]))
             from inventory import copy_metadata
             copy_metadata(db, certificate_id, result.lastrowid)
+            from transparency import record_issuance
+            record_issuance(db, certificate_pem=pem, authority_certificate_pem=authority["certificate_pem"],
+                            common_name=values["common_name"], authority_id=authority["id"], serial_number=serial,
+                            not_before=start, not_after=end, subject_alt_names=sans)
             audit_event("certificate.renewed", "certificate", str(result.lastrowid),
                         f"predecessor={certificate_id}; previous_serial={original['serial_number']}; issuer={authority['id']}; profile={values['profile']}; source={values['key_source']}")
             db.commit()

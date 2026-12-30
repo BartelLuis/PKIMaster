@@ -522,11 +522,15 @@ def _issue(row, csr_der, renewed_from_id=None):
         + ((renewed_from_id,) if renewed_from_id else ()))
     if renewed_from_id:
         audit_event("certificate.renewed", "certificate", item.lastrowid,
-                     f"{common_name}; profile={policy['profile']}; renewal_of={renewed_from_id}; "
-                     f"source=authenticated {row['protocol']} renewal")
+                    f"{common_name}; profile={policy['profile']}; renewal_of={renewed_from_id}; "
+                    f"source=authenticated {row['protocol']} renewal")
     else:
         audit_event("certificate.issued", "certificate", item.lastrowid,
                     f"{common_name}; profile={policy['profile']}; source=authenticated {row['protocol']} enrollment")
+    from transparency import record_issuance
+    record_issuance(db, certificate_pem=pem, authority_certificate_pem=authority["certificate_pem"],
+                    common_name=common_name, authority_id=authority["id"], serial_number=serial,
+                    not_before=start, not_after=end, subject_alt_names=sans)
     chain = [certificate]
     if authority["parent_chain_pem"]:
         chain.extend(x509.load_pem_x509_certificates(authority["parent_chain_pem"].encode()))

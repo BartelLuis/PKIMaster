@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-heading">
+  <div><span class="eyebrow">Transparency</span><h1>Issuance transparency log</h1><p>Every certificate this server issues is appended to a public, hash-chained log with signed Merkle checkpoints. Anyone can independently verify a certificate's inclusion.</p></div>
+  <span class="pill">{{ tree_size }} entr{{ 'y' if tree_size == 1 else 'ies' }}</span>
+</div>
+{% if head %}
+<section class="card">
+  <h2>Current checkpoint</h2>
+  <p>Merkle root over all {{ head.tree_size }} leaves, signed with this log's key:</p>
+  <p class="mono">{{ head.root_hash }}</p>
+  <p>Signed at {{ head.signed_at }} UTC (tree size {{ head.tree_size }}).</p>
+  <p>Log public key (DER, base64):</p>
+  <p class="mono small">{{ head.public_key_der }}</p>
+  <p>Machine-readable endpoints: <span class="mono">/transparency/head.json</span> (signed checkpoint), <span class="mono">/transparency/entries.json?since=N</span> (leaves), <span class="mono">/transparency/proof.json?serial=0x…</span> (inclusion proof for a certificate serial).</p>
+  <p class="muted">Verify with <span class="mono">python scripts/verify-transparency.py https://host/transparency --serial 0x…</span>.</p>
+</section>
+{% else %}
+<section class="card"><p>No certificate has been issued yet; the log starts with the first issuance.</p></section>
+{% endif %}
+{% endblock %}

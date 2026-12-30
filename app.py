@@ -232,6 +232,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     init_ocsp(app)
     from directory_publication import init_directory_publication
     init_directory_publication(app)
+    from transparency import init_transparency
+    init_transparency(app)
     from passkeys import init_passkeys
     init_passkeys(app)
 
@@ -645,6 +647,10 @@ def create_app(test_config: dict | None = None) -> Flask:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)""",
                 (common_name, authority["id"], sans, pem, encrypt_private_key(key) if key else "", serial, start, end, profile,
                  policy["template_id"], policy["template_snapshot"]))
+            from transparency import record_issuance
+            record_issuance(db, certificate_pem=pem, authority_certificate_pem=authority["certificate_pem"],
+                            common_name=common_name, authority_id=authority["id"], serial_number=serial,
+                            not_before=start, not_after=end, subject_alt_names=sans)
             audit_event("certificate.issued", "certificate", str(result.lastrowid), f"{common_name}; profile={profile}; source={'CSR' if not key else 'generated'}")
             db.commit()
             flash(f"Issued certificate '{common_name}'.", "success")

@@ -799,6 +799,10 @@ def finalize(order_id):
             (common_name, authority["id"], ", ".join(sorted(ordered)), pem, "", serial, start, end, policy["profile"], policy["template_id"], policy["template_snapshot"]))
         chain = pem + authority["certificate_pem"] + authority["parent_chain_pem"]
         db.execute("UPDATE acme_orders SET status='valid',certificate_id=?,csr_sha256=?,chain_pem=? WHERE id=?", (certificate_record.lastrowid, fingerprint, chain, order_id))
+        from transparency import record_issuance
+        record_issuance(db, certificate_pem=pem, authority_certificate_pem=authority["certificate_pem"],
+                        common_name=common_name, authority_id=authority["id"], serial_number=serial,
+                        not_before=start, not_after=end, subject_alt_names=", ".join(sorted(ordered)))
         audit_event("certificate.issued", "certificate", str(certificate_record.lastrowid), "source=ACME; account=" + account_record["id"] + "; order=" + order_id)
         db.commit()
     except AcmeError:

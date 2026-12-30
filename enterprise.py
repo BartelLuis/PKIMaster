@@ -444,7 +444,9 @@ def init_enterprise(app) -> None:
         # normal browser session and MFA.
         if request.blueprint in {"acme_protocol", "scep_protocol", "est_protocol", "ocsp"}:
             return None
-        if endpoint in {"healthz", "static", "download_crl", "publication.aia"} and request.method in {"GET", "HEAD", "OPTIONS"}:
+        if endpoint in {"healthz", "static", "download_crl", "publication.aia",
+                        "transparency.overview", "transparency.head", "transparency.entries",
+                        "transparency.proof"} and request.method in {"GET", "HEAD", "OPTIONS"}:
             return None
         installed = _db().execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
         if not installed:
