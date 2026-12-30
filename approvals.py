@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import sqlite3
 
@@ -123,8 +122,11 @@ def _payload() -> tuple[dict[str, list[str]], dict[str, str], list[str], dict[st
     secret_key = current_app.config["KEY_ENCRYPTION_SECRET"]
     if isinstance(secret_key, str):
         secret_key = secret_key.encode("utf-8")
+    # Deterministic memory-hard commitments: the same peppered scrypt salt lets a
+    # reviewing administrator replay the exact secrets without storing them.
     secret_hashes = {
-        key: [hmac.new(secret_key, value.encode("utf-8"), hashlib.sha256).hexdigest()
+        key: [hashlib.scrypt(value.encode("utf-8"), salt=secret_key,
+                             n=2 ** 14, r=8, p=1).hex()
               for value in values]
         for key, values in request.form.lists()
         if key in secret_fields and key not in TRANSIENT_AUTH_FIELDS
