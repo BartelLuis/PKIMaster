@@ -109,13 +109,36 @@ def build_response(body: bytes, db, get_setting) -> Response:
         crl_days = int(get_setting("crl_days", 7))
     except (TypeError, ValueError):
         crl_days = 7
-    builder = ocsp.OCSPResponseBuilder().responder_id(ocsp.OCSPResponderEncoding.HASH, certificate).add_response_by_hash(
-        issuer_name_hash=asked.issuer_name_hash, issuer_key_hash=asked.issuer_key_hash,
-        serial_number=asked.serial_number, algorithm=asked.hash_algorithm,
-        cert_status=cert_status, this_update=now - timedelta(minutes=5),
-        next_update=now + timedelta(days=max(1, min(crl_days, 7))),
-        revocation_time=revoked_at if cert_status == ocsp.OCSPCertStatus.REVOKED else None,
-        revocation_reason=reason if cert_status == ocsp.OCSPCertStatus.REVOKED else None)
+    if hasattr(ocsp.OCSPResponseBuilder, "add_response_by_hash"):
+        builder = ocsp.OCSPResponseBuilder().responder_id(ocsp.OCSPResponderEncoding.HASH, certificate).add_response_by_hash(
+            issuer_name_hash=asked.issuer_name_hash, issuer_key_hash=asked.issuer_key_hash,
+            serial_number=asked.serial_number, algorithm=asked.hash_algorithm,
+            cert_status=cert_status, this_update=now - timedelta(minutes=5),
+            next_update=now + timedelta(days=max(1, min(crl_days, 7))),
+            revocation_time=revoked_at if cert_status == ocsp.OCSPCertStatus.REVOKED else None,
+            revocation_reason=reason if cert_status == ocsp.OCSPCertStatus.REVOKED else None)
+    else:
+        # cryptography 43 builds the CertID from a certificate object; use the
+        # stored certificate, or a synthetic same-serial one for UNKNOWN serials.
+        if row is not None:
+            status_certificate = x509.load_pem_x509_certificate(db.execute(
+                "SELECT certificate_pem FROM certificates WHERE authority_id=? AND serial_number=?",
+                (authority["id"], hex(asked.serial_number))).fetchone()[0].encode())
+        else:
+            from cryptography.hazmat.primitives.asymmetric import ec as _ec
+            from cryptography.hazmat.primitives import hashes as _hashes
+            status_certificate = (
+                x509.CertificateBuilder().subject_name(certificate.subject).issuer_name(certificate.subject)
+                .public_key(_ec.generate_private_key(_ec.SECP256R1()).public_key())
+                .serial_number(asked.serial_number)
+                .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+                .sign(_ec.generate_private_key(_ec.SECP256R1()), _hashes.SHA256()))
+        builder = ocsp.OCSPResponseBuilder().responder_id(ocsp.OCSPResponderEncoding.HASH, certificate).add_response(
+            cert=status_certificate, issuer=certificate, algorithm=asked.hash_algorithm,
+            cert_status=cert_status, this_update=now - timedelta(minutes=5),
+            next_update=now + timedelta(days=max(1, min(crl_days, 7))),
+            revocation_time=revoked_at if cert_status == ocsp.OCSPCertStatus.REVOKED else None,
+            revocation_reason=reason if cert_status == ocsp.OCSPCertStatus.REVOKED else None)
     try:
         nonce_value = asked.extensions.get_extension_for_class(x509.OCSPNonce).value
         nonce = getattr(nonce_value, "nonce", None)
