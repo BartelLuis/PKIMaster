@@ -114,7 +114,7 @@ class ScepEstTests(unittest.TestCase):
             db.execute("""INSERT INTO enrollment_credentials
                 (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
                 VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (identifier, "Test EST device", "est", hashlib.sha256(secret.encode()).hexdigest(),
+                (identifier, "Test EST device", "est", scep_est._credential_hash("est", secret),
                  1, str(template_id), json.dumps(["example.com"]), 30,
                  scep_est._stamp(), "2999-01-01T00:00:00Z"))
             db.commit()
@@ -203,7 +203,7 @@ class ScepEstTests(unittest.TestCase):
             db.execute("""INSERT INTO enrollment_credentials
                 (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
                 VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                ("scep-credential-123", "SCEP device", "scep", hashlib.sha256(secret.encode()).hexdigest(),
+                ("scep-credential-123", "SCEP device", "scep", scep_est._credential_hash("scep", secret),
                  1, str(template_id), json.dumps(["scep.example.com"]), 30,
                  scep_est._stamp(), "2999-01-01T00:00:00Z"))
             db.commit()
@@ -295,7 +295,7 @@ class ScepEstTests(unittest.TestCase):
             db.execute("""INSERT INTO enrollment_credentials
                 (id,label,protocol,secret_hash,authority_id,template_id,domains,validity_days,created_at,expires)
                 VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                ("credential-test-123", "Test device", "est", hashlib.sha256(secret.encode()).hexdigest(),
+                ("credential-test-123", "Test device", "est", generate_password_hash(secret),
                  1, "1", json.dumps(["device.example.com"]), 30,
                  scep_est._stamp(), "2999-01-01T00:00:00Z"))
             db.commit()
@@ -304,14 +304,14 @@ class ScepEstTests(unittest.TestCase):
             self.assertNotEqual(row["secret_hash"], secret)
             self.assertIsNone(db.execute("SELECT used_at FROM enrollment_credentials WHERE id=?",
                                          (row["id"],)).fetchone()["used_at"])
-            # The legacy plain SHA-256 row is transparently upgraded to the slow format.
-            self.assertIn(":", db.execute("SELECT secret_hash FROM enrollment_credentials WHERE id=?",
-                                          (row["id"],)).fetchone()["secret_hash"])
+            # Credential rows created by releases that stored plain SHA-256 are rejected.
             db.execute("UPDATE enrollment_credentials SET secret_hash=? WHERE id=?",
-                       (generate_password_hash(secret), row["id"]))
+                       (hashlib.sha256(secret.encode()).hexdigest(), row["id"]))
             db.commit()
-            self.assertEqual(scep_est._authorize("est", "credential-test-123", secret)["id"], row["id"])
-            db.execute("UPDATE enrollment_credentials SET revoked=1 WHERE id=?", (row["id"],))
+            with self.assertRaises(ValueError):
+                scep_est._authorize("est", "credential-test-123", secret)
+            db.execute("UPDATE enrollment_credentials SET secret_hash=?, revoked=1 WHERE id=?",
+                       (generate_password_hash(secret), row["id"]))
             db.commit()
             with self.assertRaises(ValueError):
                 scep_est._authorize("est", "credential-test-123", secret)

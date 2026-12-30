@@ -415,6 +415,8 @@ def _credential_hash(protocol, secret):
     salted slow password hash. SCEP clients present only the challengePassword
     and must be found by digest, so that digest is an HMAC keyed with the
     server secret: deterministic for the lookup, useless without the key.
+    Credentials issued by releases that stored plain SHA-256 digests are
+    rejected by both paths; re-issue them after upgrading.
     """
     if protocol == "est":
         return generate_password_hash(secret)
@@ -437,17 +439,7 @@ def _authorize(protocol, identifier, secret):
     except ValueError:
         valid_secret = False
     if not valid_secret:
-        # Backward compatibility for legacy SHA-256 credential hashes. The
-        # secret is a 256-bit random token, so the fast digest is not a
-        # brute-force aid; verified rows are upgraded to the slow format below.
-        valid_secret = hmac.compare_digest(row["secret_hash"], hashlib.sha256(secret.encode("utf-8")).hexdigest())  # codeql[py/weak-sensitive-data-hashing]
-    if not valid_secret:
         raise ValueError("Enrollment credential is invalid, expired, used or revoked.")
-    if ":" not in row["secret_hash"]:
-        database = _db()
-        database.execute("UPDATE enrollment_credentials SET secret_hash=? WHERE id=?",
-                         (generate_password_hash(secret), row["id"]))
-        database.commit()
     return row
 
 
@@ -668,16 +660,6 @@ def _scep_request(body):
     row = _db().execute("""SELECT * FROM enrollment_credentials
         WHERE protocol='scep' AND secret_hash=? AND revoked=0 AND used_at IS NULL AND expires>? LIMIT 1""",
         (_credential_hash("scep", secret), _stamp())).fetchone()
-    if not row:
-        # Backward compatibility for legacy SHA-256 rows; upgrade to the peppered format.
-        row = _db().execute("""SELECT * FROM enrollment_credentials
-            WHERE protocol='scep' AND secret_hash=? AND revoked=0 AND used_at IS NULL AND expires>? LIMIT 1""",
-            (hashlib.sha256(secret.encode("utf-8")).hexdigest(), _stamp())).fetchone()
-        if row:
-            database = _db()
-            database.execute("UPDATE enrollment_credentials SET secret_hash=? WHERE id=?",
-                             (_credential_hash("scep", secret), row["id"]))
-            database.commit()
     if not row:
         raise ValueError("SCEP challengePassword credential is invalid.")
     if row["authority_id"] != authority["id"]:
