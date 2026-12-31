@@ -35,6 +35,18 @@ _PKCS11_LOCK = threading.RLock()
 _PKCS11_LIBRARIES = {}
 
 
+def _is_mldsa_private_key(key):
+    """Match any of the ML-DSA private key classes when they exist."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+    except ImportError:  # Debian's cryptography 43 predates ML-DSA support.
+        return False
+    classes = tuple(getattr(mldsa, name) for name in
+                    ("MLDSA44PrivateKey", "MLDSA65PrivateKey", "MLDSA87PrivateKey")
+                    if hasattr(mldsa, name))
+    return bool(classes) and isinstance(key, classes)
+
+
 def pss_padding():
     return padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
 
@@ -82,8 +94,16 @@ def _encoding_key():
 
 
 def sign_builder(builder, signer):
-    """Build cert/CSR/CRL using SHA256; every new RSA signature uses RSA-PSS."""
+    """Build cert/CSR/CRL; signature parameters follow the signer key type.
+
+    Every new RSA signature uses RSA-PSS; Ed25519 and ML-DSA sign without a
+    separate digest; ECDSA uses SHA-256.
+    """
     if not isinstance(signer, ExternalSigner):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        from cryptography.hazmat.primitives.asymmetric import ec as _ec
+        if isinstance(signer, ed25519.Ed25519PrivateKey) or _is_mldsa_private_key(signer):
+            return builder.sign(signer, None)
         options = {"rsa_padding": pss_padding()} if isinstance(signer, rsa.RSAPrivateKey) else {}
         return builder.sign(signer, hashes.SHA256(), **options)
     _strong_public_key(signer.public_key())

@@ -21,7 +21,7 @@ from werkzeug.utils import secure_filename
 
 from approvals import approval_gate
 from enterprise import audit_event, can_manage, configure_runtime, get_setting, init_enterprise
-from pki import (REVOCATION_REASONS, create_ca_certificate, create_ca_request,
+from pki import (REVOCATION_REASONS, available_ca_key_algorithms, create_ca_certificate, create_ca_request,
                  issue_end_entity_certificate, sign_ca_request, validate_ca_activation, valid_parent_child_roles, crl_signature_is_valid)
 
 
@@ -290,8 +290,9 @@ def create_app(test_config: dict | None = None) -> Flask:
                                active_authority_ids=active_authority_ids, key_download_enabled=key_download_enabled(),
                                revocation_reasons=REVOCATION_REASONS, now=utc_now().isoformat(),
                                counts=counts, query=query, filters=filters, page=page, total=total,
-                               issuance_templates=available_templates(db, g.user["role"]),
-                               max_leaf_days=int(get_setting("max_leaf_days", 397)))
+                                issuance_templates=available_templates(db, g.user["role"]),
+                                max_leaf_days=int(get_setting("max_leaf_days", 397)),
+                                key_algorithms=available_ca_key_algorithms())
 
     @app.get("/authorities/<int:authority_id>")
     def authority_detail(authority_id: int) -> str | Response:
@@ -318,11 +319,15 @@ def create_app(test_config: dict | None = None) -> Flask:
         role = request.form.get("role", "").strip().lower()
         common_name = request.form.get("common_name", "").strip()
         parent_id = request.form.get("parent_id", "").strip()
-        days = parse_positive_int(request.form.get("validity_days"), 3650, 1, 7300)
+        days = parse_positive_int(request.form.get("validity_days"), 3650, 1, 36500)
+        key_algorithm = request.form.get("key_algorithm", "").strip() or None
         db = get_db()
         try:
             if not name or len(name) > 100 or not common_name or role not in {"root", "intermediate", "issuing"}:
                 raise ValueError("Provide a name (up to 100 characters), role, and certificate common name.")
+            available = available_ca_key_algorithms()
+            if key_algorithm and key_algorithm not in available:
+                raise ValueError("Select a supported CA key algorithm.")
             with publication_lock() as acquired:
                 # Serialize retirement with uploads before taking SQLite's write lock.
                 if not acquired:
@@ -338,11 +343,14 @@ def create_app(test_config: dict | None = None) -> Flask:
                 if parent_id:
                     raise ValueError("A parent CA must run on a separate server. Exchange a CSR and signed certificates through the web console.")
                 signer, backend, reference = provision_authority_key()
+                if key_algorithm and signer is not None:
+                    raise ValueError("Key algorithm selection applies to encrypted software keys only.")
                 if role == "root":
-                    pem, key, serial, start, end = create_ca_certificate(common_name=common_name, validity_days=days, role=role, signer=signer)
+                    pem, key, serial, start, end = create_ca_certificate(common_name=common_name, validity_days=days, role=role,
+                                                                          signer=signer, key_algorithm=key_algorithm)
                     csr, state = "", "active"
                 else:
-                    csr, key = create_ca_request(common_name, role, signer=signer)
+                    csr, key = create_ca_request(common_name, role, signer=signer, key_algorithm=key_algorithm)
                     pem, serial, start, end, state = "", "", "", "", "pending"
                 result = db.execute("""INSERT INTO authorities
                     (name, role, common_name, certificate_pem, private_key_pem, serial_number, not_before, not_after, csr_pem, state, key_backend, key_reference)
@@ -533,7 +541,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                 if current_public_key.public_bytes(*public_format) == previous_public_key.public_bytes(*public_format):
                     raise ValueError("A CA rollover must use a new, distinct signing key.")
                 rollover_id, rollover_kind = previous["id"], "subordinate"
-            days = parse_positive_int(request.form.get("validity_days"), 365, 1, 7300)
+            days = parse_positive_int(request.form.get("validity_days"), 365, 1, 36500)
             fingerprint = hashlib.sha256(csr.public_bytes(serialization.Encoding.DER)).hexdigest()
             result = db.execute("""INSERT INTO ca_requests
                 (authority_id, common_name, role, validity_days, csr_pem, fingerprint, requested_by, rollover_of, rollover_kind)

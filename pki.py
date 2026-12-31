@@ -71,16 +71,82 @@ def build_subject(common_name: str) -> x509.Name:
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
 
 
-def generate_private_key() -> rsa.RSAPrivateKey:
-    return rsa.generate_private_key(public_exponent=65537, key_size=4096)
+def generate_private_key(algorithm: str = "rsa_4096"):
+    """Generate a CA signing key for a named algorithm profile."""
+    generators = {
+        "rsa_2048": lambda: rsa.generate_private_key(public_exponent=65537, key_size=2048),
+        "rsa_3072": lambda: rsa.generate_private_key(public_exponent=65537, key_size=3072),
+        "rsa_4096": lambda: rsa.generate_private_key(public_exponent=65537, key_size=4096),
+        "ec_p256": lambda: ec.generate_private_key(ec.SECP256R1()),
+        "ec_p384": lambda: ec.generate_private_key(ec.SECP384R1()),
+        "ec_p521": lambda: ec.generate_private_key(ec.SECP521R1()),
+        "ed25519": lambda: _ed25519_private_key_class().generate(),
+    }
+    for name, generator in _ml_dsa_generators().items():
+        generators[name] = generator
+    if algorithm not in generators:
+        raise ValueError(f"Unsupported key algorithm '{algorithm}'.")
+    return generators[algorithm]()
+
+
+def available_ca_key_algorithms() -> dict[str, str]:
+    """Key algorithm options for the console, availability-filtered."""
+    options = {
+        "rsa_2048": "RSA-2048", "rsa_3072": "RSA-3072", "rsa_4096": "RSA-4096",
+        "ec_p256": "ECC P-256", "ec_p384": "ECC P-384", "ec_p521": "ECC P-521",
+        "ed25519": "Ed25519",
+    }
+    options.update(_ml_dsa_generators())
+    return options
+
+
+def _ml_dsa_generators() -> dict:
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+    except ImportError:  # Debian's cryptography 43 predates ML-DSA support.
+        return {}
+    generators = {}
+    for name, key_class_name, label in (
+        ("ml_dsa_44", "MLDSA44PrivateKey", "ML-DSA-44"),
+        ("ml_dsa_65", "MLDSA65PrivateKey", "ML-DSA-65"),
+        ("ml_dsa_87", "MLDSA87PrivateKey", "ML-DSA-87"),
+    ):
+        if hasattr(mldsa, key_class_name):
+            generators[name] = (lambda bound=key_class_name: getattr(mldsa, bound).generate())
+    return generators
+
+
+def _is_hashless_public_key(public_key) -> bool:
+    """Ed25519 and ML-DSA keys sign without a separate digest algorithm."""
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from key_backends import _is_mldsa_private_key
+    if isinstance(public_key, ed25519.Ed25519PublicKey):
+        return True
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+    except ImportError:
+        return False
+    classes = tuple(getattr(mldsa, name) for name in
+                    ("MLDSA44PublicKey", "MLDSA65PublicKey", "MLDSA87PublicKey")
+                    if hasattr(mldsa, name))
+    return bool(classes) and isinstance(public_key, classes)
+
+
+def _ed25519_private_key_class():
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    return ed25519.Ed25519PrivateKey
 
 
 def serialize_private_key(private_key: rsa.RSAPrivateKey) -> str:
     if isinstance(private_key, ExternalSigner):
         raise ValueError("External CA private keys cannot be exported.")
+    # Ed25519 and ML-DSA keys have no traditional-OpenSSL encoding; use PKCS8.
+    from key_backends import _is_mldsa_private_key
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    traditional = not isinstance(private_key, (ed25519.Ed25519PrivateKey,)) and not _is_mldsa_private_key(private_key)
     return private_key.private_bytes(
         serialization.Encoding.PEM,
-        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.PrivateFormat.TraditionalOpenSSL if traditional else serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ).decode("ascii")
 
@@ -183,8 +249,7 @@ def _load_issuer(certificate_pem: str, private_key_pem: str | ExternalSigner, no
         private_key = _load_private_key(private_key_pem)
     except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
         raise ValueError("Invalid issuer certificate or private key.") from exc
-    if not isinstance(private_key, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey, ExternalSigner)):
-        raise ValueError("Issuer must use an RSA or ECDSA key.")
+    _validate_ca_signing_chain_key(private_key)
     public_bytes = lambda key: key.public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
     )
@@ -277,6 +342,7 @@ def create_ca_certificate(
     signer: ExternalSigner | None = None,
     aia_url: str | None = None,
     issuer_chain_pem: str = "",
+    key_algorithm: str | None = None,
 ) -> tuple[str, str, str, str, str]:
     subject = build_subject(common_name)
     _validate_validity_days(validity_days)
@@ -296,7 +362,13 @@ def create_ca_certificate(
     elif role != "root" or issuer_role is not None:
         raise ValueError("Only a root authority may be self-signed.")
     not_before, not_after = _validity_window(now, validity_days, issuer)
-    private_key = signer if signer is not None else generate_private_key()
+    if signer is not None:
+        private_key = signer
+    elif key_algorithm:
+        private_key = generate_private_key(key_algorithm)
+        _validate_exchange_key(private_key.public_key())
+    else:
+        private_key = generate_private_key()
     public_key = private_key.public_key()
     builder = (
         x509.CertificateBuilder()
@@ -320,6 +392,18 @@ def create_ca_certificate(
     return _certificate_result(certificate, private_key)
 
 
+def _validate_ca_signing_chain_key(private_key) -> None:
+    """The signing key must be a supported CA algorithm."""
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from key_backends import _is_mldsa_private_key
+    if isinstance(private_key, ExternalSigner):
+        return
+    if isinstance(private_key, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey,
+                               ed25519.Ed25519PrivateKey)) or _is_mldsa_private_key(private_key):
+        return
+    raise ValueError("CA signing keys must use RSA, approved ECDSA, Ed25519, or ML-DSA.")
+
+
 def _validate_exchange_key(public_key) -> None:
     """The CA exchange baseline is deliberately stricter than legacy leaf CSRs."""
     if isinstance(public_key, rsa.RSAPublicKey):
@@ -328,8 +412,10 @@ def _validate_exchange_key(public_key) -> None:
     elif isinstance(public_key, ec.EllipticCurvePublicKey):
         if not isinstance(public_key.curve, (ec.SECP256R1, ec.SECP384R1, ec.SECP521R1)):
             raise ValueError("CA exchange ECDSA keys must use P-256, P-384, or P-521.")
+    elif _is_hashless_public_key(public_key):
+        pass  # Ed25519 (mesh tier) and ML-DSA (PQC tier) sign whole messages.
     else:
-        raise ValueError("CA exchange requires an RSA or approved ECDSA key.")
+        raise ValueError("CA exchange requires an RSA, approved ECDSA, Ed25519, or ML-DSA key.")
 
 
 def _exchange_public_bytes(public_key) -> bytes:
@@ -337,6 +423,15 @@ def _exchange_public_bytes(public_key) -> bytes:
 
 
 def _validate_exchange_hash(signed_object) -> None:
+    if signed_object.signature_hash_algorithm is None:
+        # Hashlessness is a property of the signer, not the subject: an Ed25519
+        # or ML-DSA root signs classical-key child certificates the same way.
+        oid = signed_object.signature_algorithm_oid
+        from cryptography.x509 import SignatureAlgorithmOID
+        if (oid == SignatureAlgorithmOID.ED25519
+                or oid.dotted_string in {"2.16.840.1.101.3.4.3.17", "2.16.840.1.101.3.4.3.18", "2.16.840.1.101.3.4.3.19"}):
+            return
+        raise ValueError("Certificate and CSR signatures must use SHA-256, SHA-384, or SHA-512.")
     if not isinstance(signed_object.signature_hash_algorithm, (hashes.SHA256, hashes.SHA384, hashes.SHA512)):
         raise ValueError("Certificate and CSR signatures must use SHA-256, SHA-384, or SHA-512.")
 
@@ -415,12 +510,18 @@ def _verify_exchange_link(child: x509.Certificate, parent: x509.Certificate) -> 
         raise ValueError("CA authority certificate name does not match the supplied issuer.")
 
 
-def create_ca_request(common_name: str, role: str, *, signer: ExternalSigner | None = None) -> tuple[str, str]:
+def create_ca_request(common_name: str, role: str, *, signer: ExternalSigner | None = None,
+                      key_algorithm: str | None = None) -> tuple[str, str]:
     """Create a CA request; root requests can be used for a rollover cross-certificate."""
     if role not in {"root", "intermediate", "issuing"}:
         raise ValueError("Select a supported CA role.")
     subject = build_subject(common_name)
-    private_key = signer if signer is not None else generate_private_key()
+    if signer is not None:
+        private_key = signer
+    elif key_algorithm:
+        private_key = generate_private_key(key_algorithm)
+    else:
+        private_key = generate_private_key()
     _validate_exchange_key(private_key.public_key())
     builder = (
         x509.CertificateSigningRequestBuilder()
@@ -582,8 +683,10 @@ def _csr_key_and_names(csr_pem: str, minimum_rsa_bits: int = 2048):
         elif isinstance(public_key, ec.EllipticCurvePublicKey):
             if not isinstance(public_key.curve, (ec.SECP256R1, ec.SECP384R1, ec.SECP521R1)):
                 raise ValueError("CSR ECDSA keys must use P-256, P-384, or P-521.")
+        elif _is_hashless_public_key(public_key):
+            pass  # Ed25519 and ML-DSA end-entity keys (mesh and PQC tiers).
         else:
-            raise ValueError("CSR must use an RSA or supported ECDSA key.")
+            raise ValueError("CSR must use an RSA, supported ECDSA, Ed25519, or ML-DSA key.")
         names: list[str] = []
         for extension in csr.extensions:
             if isinstance(extension.value, x509.BasicConstraints) and extension.value.ca:
@@ -722,7 +825,8 @@ def crl_signature_is_valid(crl: x509.CertificateRevocationList, public_key) -> b
     never assume a hash, MGF, or salt length from the signature OID alone.
     """
     try:
-        if crl.signature_algorithm_oid == SignatureAlgorithmOID.RSASSA_PSS:
+        crl_oid = crl.signature_algorithm_oid
+        if crl_oid == SignatureAlgorithmOID.RSASSA_PSS:
             from asn1crypto import crl as asn1_crl
             document = asn1_crl.CertificateList.load(crl.public_bytes(serialization.Encoding.DER), strict=True)
             algorithm = document["signature_algorithm"]
@@ -743,6 +847,9 @@ def crl_signature_is_valid(crl: x509.CertificateRevocationList, public_key) -> b
             public_key.verify(crl.signature, crl.tbs_certlist_bytes,
                               padding.PSS(mgf=padding.MGF1(digest), salt_length=salt_length), digest)
             return True
+        if _is_hashless_public_key(public_key):
+            # Ed25519 and ML-DSA CRLs carry no separate digest; verify directly.
+            return crl.is_signature_valid(public_key)
         if not isinstance(crl.signature_hash_algorithm, (hashes.SHA256, hashes.SHA384, hashes.SHA512)):
             return False
         return crl.is_signature_valid(public_key)

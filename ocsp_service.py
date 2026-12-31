@@ -147,7 +147,11 @@ def build_response(body: bytes, db, get_setting) -> Response:
         builder = builder.add_extension(x509.OCSPNonce(nonce), critical=False)
     except x509.ExtensionNotFound:
         pass
-    der = builder.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+    from pki import _is_hashless_public_key
+    if _is_hashless_public_key(key.public_key()):
+        der = builder.sign(key, None).public_bytes(serialization.Encoding.DER)
+    else:
+        der = builder.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
     response = Response(der, mimetype="application/ocsp-response")
     response.headers["Cache-Control"] = "public, max-age=300"
     return response
