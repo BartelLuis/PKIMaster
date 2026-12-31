@@ -1,3 +1,13 @@
+pkimaster (0.9.0-1) trixie; urgency=medium
+
+  * Add CA key agility for tiered hierarchies: RSA-2048/3072/4096, ECC P-256/384/521, Ed25519 and ML-DSA-44/65/87.
+  * Allow 30-year offline roots (36500 days) and expose the CA key algorithm in the console.
+  * Accept Ed25519 and ML-DSA CSRs for issuing tiers; hashless signature validation by OID.
+  * CRL generation and verification across all supported CA key types, including strict parent-CRL import.
+  * OCSP signing and leaf issuance with hashless CA keys (mesh and PQC tiers).
+
+ -- PKIMaster maintainers <maintainers@pkimaster.de>  Thu, 31 Dec 2026 02:00:00 +0100
+
 pkimaster (0.8.0-1) trixie; urgency=medium
 
   * Add an RFC 6960 OCSP responder for issued certificates with nonce echo and signed error responses.
